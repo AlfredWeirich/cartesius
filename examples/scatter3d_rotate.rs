@@ -1,30 +1,29 @@
-use cartesius::{Chart3D, GridItem, MultiChart, Point3D, Series3D, SeriesStyle};
+use cartesius::{Chart3D, ChartTheme, GridItem, MultiChart, Point3D, Series3D, SeriesStyle};
 use iced::{
-    Element, Event, Length, Point, Subscription, event, mouse,
-    widget::{Column, container, text},
+    Element, Length,
+    widget::{Column, Row, button, container, text},
 };
 
 fn main() -> iced::Result {
-    iced::application("Interactive 3D Chart", App::update, App::view)
-        .subscription(App::subscription)
+    iced::application("Interactive 3D Charts (Per-Tile)", App::update, App::view)
         .antialiasing(true)
         .run()
 }
 
 struct App {
     multi_chart: MultiChart,
-    is_dragging: bool,
-    last_mouse_pos: Point,
+    dark_mode: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum Message {
-    EventOccurred(Event),
+    ToggleTheme,
+    ResetViews,
 }
 
 impl App {
     fn new() -> Self {
-        let mut spiral = Series3D::new(
+        let mut helix = Series3D::new(
             "Helix",
             SeriesStyle::Scatter {
                 radius: 4,
@@ -32,60 +31,73 @@ impl App {
                 color: None,
             },
         );
+        let mut wave = Series3D::new(
+            "Lissajous",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([255, 140, 0]),
+            },
+        );
 
-        for i in 0..100 {
+        for i in 0..120 {
             let t = i as f32 / 5.0;
-            spiral.push_point(Point3D::new(t.cos(), t.sin(), t).with_color(
+            helix.push_point(Point3D::new(t.cos(), t.sin(), t).with_color(
                 (t * 10.0).min(255.0) as u8,
                 100,
-                200,
+                220,
             ));
+            wave.push_point(Point3D::new((t * 0.5).sin(), (t * 0.75).cos(), t * 0.25));
         }
 
-        let chart_3d = Chart3D::new("Drag to Rotate")
-            .series(vec![spiral])
+        let left_3d = Chart3D::new("Helix (Drag to Rotate / Wheel to Zoom)")
+            .series(vec![helix])
             .view_orientation(0.5, 0.5)
             .labels("X", "Y", "Z");
 
+        let right_3d = Chart3D::new("3D Curve (Independent Tile)")
+            .series(vec![wave])
+            .view_orientation(0.4, 1.1)
+            .labels("X", "Y", "Z");
+
         Self {
-            multi_chart: MultiChart::new(vec![GridItem::from(chart_3d)]),
-            is_dragging: false,
-            last_mouse_pos: Point::ORIGIN,
+            multi_chart: MultiChart::new(vec![GridItem::from(left_3d), GridItem::from(right_3d)]),
+            dark_mode: false,
         }
     }
 
     fn update(&mut self, message: Message) {
         match message {
-            Message::EventOccurred(Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Left,
-            ))) => {
-                self.is_dragging = true;
+            Message::ToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+                self.multi_chart.set_theme(if self.dark_mode {
+                    ChartTheme::dark()
+                } else {
+                    ChartTheme::light()
+                });
             }
-            Message::EventOccurred(Event::Mouse(mouse::Event::ButtonReleased(
-                mouse::Button::Left,
-            ))) => {
-                self.is_dragging = false;
+            Message::ResetViews => {
+                let _ = self.multi_chart.reset_3d_view(0);
+                let _ = self.multi_chart.reset_3d_view(1);
             }
-            Message::EventOccurred(Event::Mouse(mouse::Event::CursorMoved { position })) => {
-                if self.is_dragging {
-                    let delta_x = position.x - self.last_mouse_pos.x;
-                    let delta_y = position.y - self.last_mouse_pos.y;
-                    let sensitivity = 0.01;
-
-                    self.multi_chart.rotate_all_3d(
-                        -(f64::from(delta_x)) * sensitivity,
-                        f64::from(delta_y) * sensitivity,
-                    );
-                }
-                self.last_mouse_pos = position;
-            }
-            Message::EventOccurred(_) => {}
         }
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let controls = Row::new()
+            .spacing(12)
+            .push(text("Drag any 3D chart to rotate it independently; scroll to zoom.").size(16))
+            .push(
+                button(if self.dark_mode {
+                    "Light Theme"
+                } else {
+                    "Dark Theme"
+                })
+                .on_press(Message::ToggleTheme),
+            )
+            .push(button("Reset Views").on_press(Message::ResetViews));
+
         let content = Column::new()
-            .push(text("Click and Drag to Rotate").size(20))
+            .push(controls)
             .push(
                 container(self.multi_chart.to_element())
                     .width(Length::Fill)
@@ -98,10 +110,6 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        event::listen().map(Message::EventOccurred)
     }
 }
 

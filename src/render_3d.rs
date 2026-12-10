@@ -1,19 +1,41 @@
-//! 3D Cartesian chart rendering.
+//! 3D Cartesian chart rendering with back-to-front depth sorting and theme support.
 
 use plotters::coord::Shift;
 use plotters::prelude::*;
 
 use crate::layout::bounds_for_chart_3d;
 use crate::model::{Chart3D, SeriesStyle};
+use crate::theme::ChartTheme;
 
-/// Renders a single 3D chart into `area` without panicking on backend or data errors.
+struct DepthSortedMarker {
+    pos: (f32, f32, f32),
+    radius: i32,
+    style: ShapeStyle,
+}
+
+/// Sorts `(depth, payload)` items back-to-front (largest projection distance first)
+/// according to `plotters`' `projected_depth` convention.
+pub(crate) fn sort_back_to_front<T>(items: &mut [(i32, T)]) {
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
+}
+
+/// Renders a single 3D chart into `area` with effective `(pitch, yaw, scale)` and `theme`.
 pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     chart: &Chart3D,
+    camera: (f64, f64, f64),
     area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
 ) {
+    if let Some(bg) = theme.background_rgb()
+        && let Err(err) = area.fill(&bg)
+    {
+        tracing::warn!(?err, "failed to fill 3D chart background");
+    }
+
+    let fg = theme.foreground_rgb();
     let mut cb = ChartBuilder::on(area);
     if !chart.title.is_empty() {
-        cb.caption(&chart.title, ("sans-serif", 18));
+        cb.caption(&chart.title, ("sans-serif", 18).into_font().color(&fg));
     }
 
     let ((x_min, x_max), (y_min, y_max), (z_min, z_max)) = bounds_for_chart_3d(chart);
@@ -29,16 +51,20 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         }
     };
 
+    let (pitch, yaw, scale) = camera;
     chart_ctx.with_projection(|mut pb| {
-        pb.pitch = chart.pitch;
-        pb.yaw = chart.yaw;
-        pb.scale = chart.scale;
+        pb.pitch = pitch;
+        pb.yaw = yaw;
+        pb.scale = scale;
         pb.into_matrix()
     });
 
     let mut axis_conf = chart_ctx.configure_axes();
     axis_conf
-        .light_grid_style(BLACK.mix(0.15))
+        .axis_panel_style(theme.grid_rgba())
+        .bold_grid_style(theme.grid_rgba())
+        .light_grid_style(theme.grid_rgba())
+        .label_style(("sans-serif", 12).into_font().color(&fg))
         .max_light_lines(3);
 
     if chart.x_label.is_some() {
@@ -63,12 +89,21 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     ];
 
     if let Err(err) = chart_ctx.draw_series(axis_labels.into_iter().filter_map(|(label, pos)| {
-        label.map(|text| Text::new(format!("  {text}"), pos, ("sans-serif", 15).into_font()))
+        label.map(|text| {
+            Text::new(
+                format!("  {text}"),
+                pos,
+                ("sans-serif", 15).into_font().color(&fg),
+            )
+        })
     })) {
         tracing::warn!(?err, "failed to draw 3D axis labels");
     }
 
     let has_legend = chart.series.iter().any(|s| !s.label.is_empty());
+
+    // Collect all scatter markers across series so they can be globally depth-sorted (back-to-front).
+    let mut sorted_markers: Vec<(i32, DepthSortedMarker)> = Vec::new();
 
     for (k, series) in chart.series.iter().enumerate() {
         let default_color = if let Some([r, g, b]) = series.style.color() {
@@ -84,10 +119,12 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
                 filled,
                 ..
             } => {
-                let draw_res = chart_ctx.draw_series(series.points().iter().filter_map(|p| {
+                let coord = chart_ctx.as_coord_spec();
+                for p in series.points() {
                     if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-                        return None;
+                        continue;
                     }
+                    let depth = coord.projected_depth(&p.x, &p.y, &p.z);
                     let r = p.radius.unwrap_or(def_radius) as i32;
                     let c = p
                         .color
@@ -98,26 +135,30 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
                     } else {
                         ShapeStyle::from(&c).stroke_width(2)
                     };
-                    Some(Circle::new((p.x, p.y, p.z), r, style))
-                }));
+                    sorted_markers.push((
+                        depth,
+                        DepthSortedMarker {
+                            pos: (p.x, p.y, p.z),
+                            radius: r,
+                            style,
+                        },
+                    ));
+                }
 
-                match draw_res {
-                    Ok(anno) => {
-                        if !series.label.is_empty() {
-                            let legend_r = def_radius.clamp(2, 8) as i32;
-                            anno.label(&series.label).legend(move |(x, y)| {
-                                let style = if filled {
-                                    ShapeStyle::from(&default_color).filled()
-                                } else {
-                                    ShapeStyle::from(&default_color).stroke_width(2)
-                                };
-                                Circle::new((x + 10, y), legend_r, style)
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(?err, "failed to draw 3D scatter series");
-                    }
+                // Register legend entry independently of sorted drawing order.
+                if !series.label.is_empty()
+                    && let Ok(anno) =
+                        chart_ctx.draw_series(std::iter::empty::<Circle<(f32, f32, f32), i32>>())
+                {
+                    let legend_r = def_radius.clamp(2, 8) as i32;
+                    anno.label(&series.label).legend(move |(x, y)| {
+                        let style = if filled {
+                            ShapeStyle::from(&default_color).filled()
+                        } else {
+                            ShapeStyle::from(&default_color).stroke_width(2)
+                        };
+                        Circle::new((x + 10, y), legend_r, style)
+                    });
                 }
             }
             SeriesStyle::Line { width, .. } => {
@@ -169,14 +210,37 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         }
     }
 
+    if !sorted_markers.is_empty() {
+        sort_back_to_front(&mut sorted_markers);
+        if let Err(err) = chart_ctx
+            .draw_series(sorted_markers.into_iter().map(|(_, m)| Circle::new(m.pos, m.radius, m.style)))
+        {
+            tracing::warn!(?err, "failed to draw depth-sorted 3D scatter markers");
+        }
+    }
+
     if has_legend
         && let Err(err) = chart_ctx
             .configure_series_labels()
-            .border_style(BLACK.mix(0.5))
-            .background_style(WHITE.mix(0.9))
+            .label_font(("sans-serif", 12).into_font().color(&fg))
+            .border_style(theme.legend_border_rgba())
+            .background_style(theme.legend_bg_rgba())
             .position(SeriesLabelPosition::UpperRight)
             .draw()
     {
         tracing::warn!(?err, "failed to draw 3D chart legend");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_back_to_front_places_farther_points_first() {
+        let mut pts = vec![(10, "near"), (500, "far"), (120, "mid"), (-50, "closest")];
+        sort_back_to_front(&mut pts);
+        let order: Vec<&str> = pts.into_iter().map(|(_, label)| label).collect();
+        assert_eq!(order, vec!["far", "mid", "near", "closest"]);
     }
 }

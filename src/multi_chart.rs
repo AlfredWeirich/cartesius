@@ -1,11 +1,16 @@
-//! Multi-chart grid widget with internal canvas caching and safe mutations.
+//! Multi-chart grid widget with per-tile canvas caching, GPU-accelerated image tiles,
+//! configurable themes, and local 3D mouse rotation/zoom interaction.
 
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 
-use iced::widget::canvas::Cache;
-use iced::{Element, Length};
+use bytes::{BufMut, Bytes, BytesMut};
+use iced::event::Status;
+use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
+use iced::widget::canvas::{Cache, Event};
+use iced::widget::{Column, Row, Space, container, image as iced_image, text};
+use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
 use plotters::coord::Shift;
 use plotters::prelude::*;
 use plotters_iced::{Chart, ChartWidget, DrawingArea};
@@ -15,19 +20,306 @@ use crate::layout::calculate_grid;
 use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
 use crate::render_2d::draw_single_chart;
 use crate::render_3d::draw_single_chart_3d;
-use crate::render_image::draw_grid_image;
+use crate::theme::ChartTheme;
 
-const MIN_ROOT_PX: u32 = 50;
 const MIN_TILE_PX: u32 = 60;
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.05;
+const MIN_3D_SCALE: f64 = 0.2;
+const MAX_3D_SCALE: f64 = 3.0;
+const DRAG_SENSITIVITY: f64 = 0.01;
 
-/// A grid container of 2D charts, 3D charts, and raw images backed by an `iced` canvas cache.
-pub struct MultiChart {
+/// Converts a validated RGB8 slice into a tightly packed RGBA8 [`Bytes`] buffer (alpha = 255)
+/// suitable for zero-copy GPU texture handles in `iced`.
+pub(crate) fn rgb8_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
+    let pixel_count = rgb.len() / 3;
+    let mut out = BytesMut::with_capacity(pixel_count * 4);
+    for chunk in rgb.chunks_exact(3) {
+        out.put_u8(chunk[0]);
+        out.put_u8(chunk[1]);
+        out.put_u8(chunk[2]);
+        out.put_u8(255);
+    }
+    out.freeze()
+}
+
+fn build_image_handle(img: &RawImage) -> iced_image::Handle {
+    let rgba = rgb8_to_rgba8_bytes(img.pixels());
+    iced_image::Handle::from_rgba(img.width(), img.height(), rgba)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Interactive3DDelta {
+    delta_pitch: f64,
+    delta_yaw: f64,
+    scale_factor: f64,
+}
+
+impl Default for Interactive3DDelta {
+    fn default() -> Self {
+        Self {
+            delta_pitch: 0.0,
+            delta_yaw: 0.0,
+            scale_factor: 1.0,
+        }
+    }
+}
+
+struct GridTile {
+    item: GridItem,
     cache: Cache,
-    items: Vec<GridItem>,
     redraw_count: Cell<usize>,
+    cache_generation: Cell<u64>,
+    image_handle: Option<iced_image::Handle>,
+    camera_delta: Cell<Interactive3DDelta>,
+}
+
+impl fmt::Debug for GridTile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GridTile")
+            .field("item", &self.item)
+            .field("redraw_count", &self.redraw_count.get())
+            .field("cache_generation", &self.cache_generation.get())
+            .field("camera_delta", &self.camera_delta.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GridTile {
+    fn new(item: GridItem) -> Self {
+        let image_handle = match &item {
+            GridItem::Image(img) => Some(build_image_handle(img)),
+            GridItem::Chart(_) | GridItem::Chart3D(_) => None,
+        };
+        Self {
+            item,
+            cache: Cache::default(),
+            redraw_count: Cell::new(0),
+            cache_generation: Cell::new(0),
+            image_handle,
+            camera_delta: Cell::new(Interactive3DDelta::default()),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.cache.clear();
+        self.cache_generation
+            .set(self.cache_generation.get().saturating_add(1));
+    }
+
+    fn refresh_image_handle(&mut self) {
+        if let GridItem::Image(img) = &self.item {
+            self.image_handle = Some(build_image_handle(img));
+        }
+    }
+
+    fn effective_3d_camera(&self) -> Option<(f64, f64, f64)> {
+        let GridItem::Chart3D(chart) = &self.item else {
+            return None;
+        };
+        let delta = self.camera_delta.get();
+        let pitch = (chart.pitch + delta.delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
+        let yaw = (chart.yaw + delta.delta_yaw).rem_euclid(TAU);
+        let scale = (chart.scale * delta.scale_factor).clamp(MIN_3D_SCALE, MAX_3D_SCALE);
+        Some((pitch, yaw, scale))
+    }
+
+    fn apply_local_3d_rotation(&self, delta_yaw: f64, delta_pitch: f64) {
+        if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
+            return;
+        }
+        let GridItem::Chart3D(chart) = &self.item else {
+            return;
+        };
+        let mut delta = self.camera_delta.get();
+        let next_pitch = (chart.pitch + delta.delta_pitch + delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
+        delta.delta_pitch = next_pitch - chart.pitch;
+        delta.delta_yaw = (delta.delta_yaw + delta_yaw).rem_euclid(TAU);
+        self.camera_delta.set(delta);
+        self.invalidate();
+    }
+
+    fn apply_local_3d_zoom(&self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let GridItem::Chart3D(chart) = &self.item else {
+            return;
+        };
+        let mut delta = self.camera_delta.get();
+        let next_scale =
+            (chart.scale * delta.scale_factor * factor).clamp(MIN_3D_SCALE, MAX_3D_SCALE);
+        if chart.scale > 0.0 {
+            delta.scale_factor = next_scale / chart.scale;
+            self.camera_delta.set(delta);
+            self.invalidate();
+        }
+    }
+
+    fn reset_3d_interaction(&self) {
+        self.camera_delta.set(Interactive3DDelta::default());
+        self.invalidate();
+    }
+}
+
+struct Tile2DView<'a> {
+    tile: &'a GridTile,
+    theme: ChartTheme,
+}
+
+impl<Message> Chart<Message> for Tile2DView<'_> {
+    type State = ();
+
+    fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
+
+    fn draw<R, F>(&self, renderer: &R, size: iced::Size, f: F) -> iced::widget::canvas::Geometry
+    where
+        R: plotters_iced::Renderer,
+        F: Fn(&mut iced::widget::canvas::Frame),
+    {
+        plotters_iced::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+    }
+
+    fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
+        self.tile
+            .redraw_count
+            .set(self.tile.redraw_count.get().saturating_add(1));
+
+        let (w, h) = root.dim_in_pixel();
+        if w < MIN_TILE_PX || h < MIN_TILE_PX {
+            tracing::debug!(
+                width = w,
+                height = h,
+                "skipping 2D chart tile smaller than minimum renderable size"
+            );
+            return;
+        }
+
+        if let GridItem::Chart(chart) = &self.tile.item {
+            draw_single_chart(chart, &root, &self.theme);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tile3DInteractionState {
+    is_dragging: bool,
+    last_cursor: Option<Point>,
+}
+
+struct Tile3DView<'a> {
+    tile: &'a GridTile,
+    theme: ChartTheme,
+}
+
+impl<Message> Chart<Message> for Tile3DView<'_> {
+    type State = Tile3DInteractionState;
+
+    fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
+
+    fn draw<R, F>(&self, renderer: &R, size: iced::Size, f: F) -> iced::widget::canvas::Geometry
+    where
+        R: plotters_iced::Renderer,
+        F: Fn(&mut iced::widget::canvas::Frame),
+    {
+        plotters_iced::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+    }
+
+    fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
+        self.tile
+            .redraw_count
+            .set(self.tile.redraw_count.get().saturating_add(1));
+
+        let (w, h) = root.dim_in_pixel();
+        if w < MIN_TILE_PX || h < MIN_TILE_PX {
+            tracing::debug!(
+                width = w,
+                height = h,
+                "skipping 3D chart tile smaller than minimum renderable size"
+            );
+            return;
+        }
+
+        if let (GridItem::Chart3D(chart), Some(camera)) =
+            (&self.tile.item, self.tile.effective_3d_camera())
+        {
+            draw_single_chart_3d(chart, camera, &root, &self.theme);
+        }
+    }
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> (Status, Option<Message>) {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if cursor.is_over(bounds) {
+                    state.is_dragging = true;
+                    state.last_cursor = cursor.position();
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.is_dragging {
+                    state.is_dragging = false;
+                    state.last_cursor = None;
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if state.is_dragging {
+                    if let Some(last) = state.last_cursor {
+                        let dx = f64::from(position.x - last.x);
+                        let dy = f64::from(position.y - last.y);
+                        self.tile
+                            .apply_local_3d_rotation(-dx * DRAG_SENSITIVITY, dy * DRAG_SENSITIVITY);
+                    }
+                    state.last_cursor = Some(position);
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let scroll_y = match delta {
+                    ScrollDelta::Lines { y, .. } => f64::from(y),
+                    ScrollDelta::Pixels { y, .. } => f64::from(y) / 30.0,
+                };
+                let factor = (1.0 + scroll_y * 0.1).clamp(0.5, 1.5);
+                self.tile.apply_local_3d_zoom(factor);
+                return (Status::Captured, None);
+            }
+            _ => {}
+        }
+
+        (Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Interaction {
+        if state.is_dragging {
+            Interaction::Grabbing
+        } else if cursor.is_over(bounds) {
+            Interaction::Grab
+        } else {
+            Interaction::Idle
+        }
+    }
+}
+
+/// A grid container of 2D charts, interactive 3D charts, and GPU-rendered RGB8 images.
+///
+/// Each tile maintains its own [`iced::widget::canvas::Cache`] (or GPU texture handle for images),
+/// so mutating one tile never forces unrelated static tiles to redraw.
+pub struct MultiChart {
+    tiles: Vec<GridTile>,
     space_x: u32,
     space_y: u32,
+    theme: ChartTheme,
 }
 
 impl Default for MultiChart {
@@ -39,24 +331,23 @@ impl Default for MultiChart {
 impl fmt::Debug for MultiChart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MultiChart")
-            .field("items", &self.items)
-            .field("redraw_count", &self.redraw_count.get())
+            .field("tiles", &self.tiles)
             .field("space_x", &self.space_x)
             .field("space_y", &self.space_y)
-            .finish_non_exhaustive()
+            .field("theme", &self.theme)
+            .finish()
     }
 }
 
 impl MultiChart {
-    /// Creates a new `MultiChart` grid with the provided items and default 15 px tile spacing.
+    /// Creates a new `MultiChart` grid with per-tile caches, 15 px spacing, and [`ChartTheme::light`].
     #[must_use]
     pub fn new(items: Vec<GridItem>) -> Self {
         Self {
-            cache: Cache::default(),
-            items,
-            redraw_count: Cell::new(0),
+            tiles: items.into_iter().map(GridTile::new).collect(),
             space_x: 15,
             space_y: 15,
+            theme: ChartTheme::default(),
         }
     }
 
@@ -74,34 +365,70 @@ impl MultiChart {
         self
     }
 
-    /// Returns a read-only slice of all grid items.
+    /// Configures the [`ChartTheme`] used for all tiles in the grid.
     #[must_use]
-    pub fn items(&self) -> &[GridItem] {
-        &self.items
+    pub fn with_theme(mut self, theme: ChartTheme) -> Self {
+        self.theme = theme;
+        self
+    }
+
+    /// Updates the active [`ChartTheme`] and invalidates all tile caches.
+    pub fn set_theme(&mut self, theme: ChartTheme) {
+        self.theme = theme;
+        self.clear_cache();
+    }
+
+    /// Returns the currently active [`ChartTheme`].
+    #[must_use]
+    pub fn theme(&self) -> ChartTheme {
+        self.theme
+    }
+
+    /// Returns a read-only iterator over all grid items.
+    pub fn items(&self) -> impl Iterator<Item = &GridItem> {
+        self.tiles.iter().map(|t| &t.item)
+    }
+
+    /// Returns a read-only reference to the grid item at `idx`.
+    #[must_use]
+    pub fn item(&self, idx: usize) -> Option<&GridItem> {
+        self.tiles.get(idx).map(|t| &t.item)
     }
 
     /// Returns the number of items in the grid.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.tiles.len()
     }
 
     /// Returns `true` if the grid contains no items.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.tiles.is_empty()
     }
 
-    /// Returns the number of actual canvas redraws performed so far.
+    /// Returns the sum of canvas redraws performed across all tiles.
     #[must_use]
     pub fn redraw_count(&self) -> usize {
-        self.redraw_count.get()
+        self.tiles.iter().map(|t| t.redraw_count.get()).sum()
+    }
+
+    /// Returns the number of canvas redraws performed for tile `idx`.
+    #[must_use]
+    pub fn tile_redraw_count(&self, idx: usize) -> Option<usize> {
+        self.tiles.get(idx).map(|t| t.redraw_count.get())
+    }
+
+    /// Returns the monotonic cache invalidation generation counter for tile `idx`.
+    #[must_use]
+    pub fn tile_cache_generation(&self, idx: usize) -> Option<u64> {
+        self.tiles.get(idx).map(|t| t.cache_generation.get())
     }
 
     /// Returns a read-only reference to a 2D chart at `idx`, if present and of kind `Chart`.
     #[must_use]
     pub fn chart(&self, idx: usize) -> Option<&SingleChart> {
-        match self.items.get(idx) {
+        match self.tiles.get(idx).map(|t| &t.item) {
             Some(GridItem::Chart(c)) => Some(c),
             _ => None,
         }
@@ -110,43 +437,46 @@ impl MultiChart {
     /// Returns a read-only reference to a 3D chart at `idx`, if present and of kind `Chart3D`.
     #[must_use]
     pub fn chart3d(&self, idx: usize) -> Option<&Chart3D> {
-        match self.items.get(idx) {
+        match self.tiles.get(idx).map(|t| &t.item) {
             Some(GridItem::Chart3D(c)) => Some(c),
             _ => None,
         }
     }
 
+    /// Returns the effective `(pitch, yaw, scale)` of a 3D chart tile, including any local mouse interaction.
+    #[must_use]
+    pub fn effective_3d_camera(&self, idx: usize) -> Option<(f64, f64, f64)> {
+        self.tiles.get(idx).and_then(GridTile::effective_3d_camera)
+    }
+
     /// Returns a read-only reference to a raw image at `idx`, if present and of kind `Image`.
     #[must_use]
     pub fn image(&self, idx: usize) -> Option<&RawImage> {
-        match self.items.get(idx) {
+        match self.tiles.get(idx).map(|t| &t.item) {
             Some(GridItem::Image(img)) => Some(img),
             _ => None,
         }
     }
 
-    /// Appends a new item to the grid and invalidates the render cache.
+    /// Appends a new item to the grid.
     pub fn push_item(&mut self, item: impl Into<GridItem>) {
-        self.items.push(item.into());
-        self.cache.clear();
+        self.tiles.push(GridTile::new(item.into()));
     }
 
-    /// Removes and returns the item at `idx`, invalidating the render cache.
+    /// Removes and returns the item at `idx`.
     ///
     /// # Errors
     ///
     /// Returns [`CartesiusError::IndexOutOfBounds`] if `idx >= self.len()`.
     pub fn remove_item(&mut self, idx: usize) -> Result<GridItem, CartesiusError> {
-        let len = self.items.len();
+        let len = self.tiles.len();
         if idx >= len {
             return Err(CartesiusError::IndexOutOfBounds { idx, len });
         }
-        let removed = self.items.remove(idx);
-        self.cache.clear();
-        Ok(removed)
+        Ok(self.tiles.remove(idx).item)
     }
 
-    /// Mutates a 2D chart via a closure and automatically invalidates the render cache.
+    /// Mutates a 2D chart via a closure and invalidates only that tile's cache.
     ///
     /// # Errors
     ///
@@ -156,23 +486,23 @@ impl MultiChart {
         idx: usize,
         f: impl FnOnce(&mut SingleChart) -> R,
     ) -> Result<R, CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(idx) {
-            Some(GridItem::Chart(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx,
-                    expected: "Chart",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Chart(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart",
+            });
         };
         let result = f(chart);
-        self.cache.clear();
+        tile.invalidate();
         Ok(result)
     }
 
-    /// Mutates a 3D chart via a closure and automatically invalidates the render cache.
+    /// Mutates a 3D chart via a closure and invalidates only that tile's cache.
     ///
     /// # Errors
     ///
@@ -182,23 +512,23 @@ impl MultiChart {
         idx: usize,
         f: impl FnOnce(&mut Chart3D) -> R,
     ) -> Result<R, CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(idx) {
-            Some(GridItem::Chart3D(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx,
-                    expected: "Chart3D",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Chart3D(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart3D",
+            });
         };
         let result = f(chart);
-        self.cache.clear();
+        tile.invalidate();
         Ok(result)
     }
 
-    /// Mutates a raw image via a closure and automatically invalidates the render cache.
+    /// Mutates a raw image via a closure and rebuilds only that tile's GPU texture handle.
     ///
     /// # Errors
     ///
@@ -208,23 +538,24 @@ impl MultiChart {
         idx: usize,
         f: impl FnOnce(&mut RawImage) -> R,
     ) -> Result<R, CartesiusError> {
-        let len = self.items.len();
-        let img = match self.items.get_mut(idx) {
-            Some(GridItem::Image(img)) => img,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx,
-                    expected: "Image",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Image(img) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Image",
+            });
         };
         let result = f(img);
-        self.cache.clear();
+        tile.refresh_image_handle();
+        tile.invalidate();
         Ok(result)
     }
 
-    /// Appends a point to a specific series inside a 2D chart and clears the render cache.
+    /// Appends a point to a specific series inside a 2D chart and invalidates only that tile's cache.
     ///
     /// # Errors
     ///
@@ -236,16 +567,19 @@ impl MultiChart {
         series_idx: usize,
         point: impl Into<PointData>,
     ) -> Result<(), CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(chart_idx) {
-            Some(GridItem::Chart(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx: chart_idx,
-                    expected: "Chart",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx: chart_idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(chart_idx)
+            .ok_or(CartesiusError::IndexOutOfBounds {
+                idx: chart_idx,
+                len,
+            })?;
+        let GridItem::Chart(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx: chart_idx,
+                expected: "Chart",
+            });
         };
         let series_len = chart.series.len();
         let series = chart
@@ -257,11 +591,11 @@ impl MultiChart {
                 len: series_len,
             })?;
         series.push_point(point);
-        self.cache.clear();
+        tile.invalidate();
         Ok(())
     }
 
-    /// Appends a point to a specific series inside a 3D chart and clears the render cache.
+    /// Appends a point to a specific series inside a 3D chart and invalidates only that tile's cache.
     ///
     /// # Errors
     ///
@@ -273,16 +607,19 @@ impl MultiChart {
         series_idx: usize,
         point: impl Into<Point3D>,
     ) -> Result<(), CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(chart_idx) {
-            Some(GridItem::Chart3D(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx: chart_idx,
-                    expected: "Chart3D",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx: chart_idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(chart_idx)
+            .ok_or(CartesiusError::IndexOutOfBounds {
+                idx: chart_idx,
+                len,
+            })?;
+        let GridItem::Chart3D(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx: chart_idx,
+                expected: "Chart3D",
+            });
         };
         let series_len = chart.series.len();
         let series = chart
@@ -294,11 +631,11 @@ impl MultiChart {
                 len: series_len,
             })?;
         series.push_point(point);
-        self.cache.clear();
+        tile.invalidate();
         Ok(())
     }
 
-    /// Replaces all points of a 2D series (respecting its sliding window) and clears the cache.
+    /// Replaces all points of a 2D series (respecting its sliding window) and invalidates only that tile.
     ///
     /// # Errors
     ///
@@ -310,16 +647,19 @@ impl MultiChart {
         series_idx: usize,
         data: impl IntoIterator<Item = impl Into<PointData>>,
     ) -> Result<(), CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(chart_idx) {
-            Some(GridItem::Chart(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx: chart_idx,
-                    expected: "Chart",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx: chart_idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(chart_idx)
+            .ok_or(CartesiusError::IndexOutOfBounds {
+                idx: chart_idx,
+                len,
+            })?;
+        let GridItem::Chart(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx: chart_idx,
+                expected: "Chart",
+            });
         };
         let series_len = chart.series.len();
         let series = chart
@@ -331,11 +671,11 @@ impl MultiChart {
                 len: series_len,
             })?;
         series.set_points(data);
-        self.cache.clear();
+        tile.invalidate();
         Ok(())
     }
 
-    /// Replaces all points of a 3D series (respecting its sliding window) and clears the cache.
+    /// Replaces all points of a 3D series (respecting its sliding window) and invalidates only that tile.
     ///
     /// # Errors
     ///
@@ -347,16 +687,19 @@ impl MultiChart {
         series_idx: usize,
         data: impl IntoIterator<Item = impl Into<Point3D>>,
     ) -> Result<(), CartesiusError> {
-        let len = self.items.len();
-        let chart = match self.items.get_mut(chart_idx) {
-            Some(GridItem::Chart3D(c)) => c,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx: chart_idx,
-                    expected: "Chart3D",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx: chart_idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(chart_idx)
+            .ok_or(CartesiusError::IndexOutOfBounds {
+                idx: chart_idx,
+                len,
+            })?;
+        let GridItem::Chart3D(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx: chart_idx,
+                expected: "Chart3D",
+            });
         };
         let series_len = chart.series.len();
         let series = chart
@@ -368,11 +711,11 @@ impl MultiChart {
                 len: series_len,
             })?;
         series.set_points(data);
-        self.cache.clear();
+        tile.invalidate();
         Ok(())
     }
 
-    /// Replaces the RGB8 pixel buffer of an image item and clears the render cache.
+    /// Replaces the RGB8 pixel buffer of an image tile and uploads a fresh GPU texture handle.
     ///
     /// # Errors
     ///
@@ -383,110 +726,193 @@ impl MultiChart {
         idx: usize,
         new_pixels: Vec<u8>,
     ) -> Result<(), CartesiusError> {
-        let len = self.items.len();
-        let img = match self.items.get_mut(idx) {
-            Some(GridItem::Image(img)) => img,
-            Some(_) => {
-                return Err(CartesiusError::WrongItemKind {
-                    idx,
-                    expected: "Image",
-                });
-            }
-            None => return Err(CartesiusError::IndexOutOfBounds { idx, len }),
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Image(img) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Image",
+            });
         };
         img.set_pixels(new_pixels)?;
-        self.cache.clear();
+        tile.refresh_image_handle();
+        tile.invalidate();
         Ok(())
     }
 
-    /// Rotates all 3D charts by `(delta_yaw, delta_pitch)` in radians and clears the cache if any changed.
+    /// Rotates a specific 3D chart tile by `(delta_yaw, delta_pitch)` in radians and invalidates only its cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn rotate_3d(
+        &mut self,
+        idx: usize,
+        delta_yaw: f64,
+        delta_pitch: f64,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Chart3D(chart) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart3D",
+            });
+        };
+        if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
+            return Ok(());
+        }
+        chart.yaw = (chart.yaw + delta_yaw).rem_euclid(TAU);
+        chart.pitch = (chart.pitch + delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
+        tile.invalidate();
+        Ok(())
+    }
+
+    /// Rotates all 3D charts by `(delta_yaw, delta_pitch)` in radians and invalidates only 3D tile caches.
     ///
     /// Pitch is clamped to prevent camera flipping and yaw is normalized into `[0, 2π)`.
     pub fn rotate_all_3d(&mut self, delta_yaw: f64, delta_pitch: f64) {
         if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
             return;
         }
-        let mut changed = false;
-        for item in &mut self.items {
-            if let GridItem::Chart3D(chart) = item {
+        for tile in &mut self.tiles {
+            if let GridItem::Chart3D(chart) = &mut tile.item {
                 chart.yaw = (chart.yaw + delta_yaw).rem_euclid(TAU);
                 chart.pitch = (chart.pitch + delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
-                changed = true;
+                tile.invalidate();
             }
         }
-        if changed {
-            self.cache.clear();
+    }
+
+    /// Resets any local mouse drag/zoom offset on the 3D chart tile at `idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn reset_3d_view(&mut self, idx: usize) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        if !matches!(tile.item, GridItem::Chart3D(_)) {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart3D",
+            });
+        }
+        tile.reset_3d_interaction();
+        Ok(())
+    }
+
+    /// Clears all tile caches to force a full redraw on the next frame.
+    pub fn clear_cache(&mut self) {
+        for tile in &self.tiles {
+            tile.invalidate();
         }
     }
 
-    /// Clears the canvas cache to force a redraw on the next frame.
-    pub fn clear_cache(&mut self) {
-        self.cache.clear();
-    }
-
-    /// Wraps this `MultiChart` into an `iced` [`Element`] filling its parent container.
+    /// Builds a native `iced` grid [`Element`] with per-tile chart widgets and GPU-accelerated images.
     #[must_use]
     pub fn to_element<'a, Message>(&'a self) -> Element<'a, Message>
     where
         Message: 'a,
     {
-        ChartWidget::new(self)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-}
-
-impl<Message> Chart<Message> for MultiChart {
-    type State = ();
-
-    fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
-
-    fn draw<R, F>(&self, renderer: &R, size: iced::Size, f: F) -> iced::widget::canvas::Geometry
-    where
-        R: plotters_iced::Renderer,
-        F: Fn(&mut iced::widget::canvas::Frame),
-    {
-        plotters_iced::Renderer::draw_cache(renderer, &self.cache, size, f)
-    }
-
-    fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
-        self.redraw_count
-            .set(self.redraw_count.get().saturating_add(1));
-
-        let (w, h) = root.dim_in_pixel();
-        if w < MIN_ROOT_PX || h < MIN_ROOT_PX {
-            return;
-        }
-
-        let n = self.items.len();
+        let n = self.tiles.len();
         if n == 0 {
-            return;
+            return Space::new(Length::Fill, Length::Fill).into();
         }
 
         let (rows, cols) = calculate_grid(n);
-        let tiles = root.split_evenly((rows, cols));
-        let dx_half = self.space_x / 2;
-        let dx_rem = self.space_x - dx_half;
-        let dy_half = self.space_y / 2;
-        let dy_rem = self.space_y - dy_half;
+        let mut grid = Column::new()
+            .spacing(self.space_y as f32)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
-        for (i, area) in tiles.iter().take(n).enumerate() {
-            let padded = area.margin(dy_half, dy_rem, dx_half, dx_rem);
-            let (tw, th) = padded.dim_in_pixel();
-            if tw < MIN_TILE_PX || th < MIN_TILE_PX {
-                tracing::debug!(
-                    tile_index = i,
-                    width = tw,
-                    height = th,
-                    "skipping chart tile smaller than minimum renderable size"
-                );
-                continue;
+        for r in 0..rows {
+            let mut row = Row::new()
+                .spacing(self.space_x as f32)
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if let Some(tile) = self.tiles.get(idx) {
+                    row = row.push(self.tile_element(tile));
+                } else {
+                    row = row.push(Space::new(Length::Fill, Length::Fill));
+                }
             }
-            match &self.items[i] {
-                GridItem::Chart(chart) => draw_single_chart(chart, &padded),
-                GridItem::Chart3D(chart) => draw_single_chart_3d(chart, &padded),
-                GridItem::Image(img) => draw_grid_image(img, &padded),
+            grid = grid.push(row);
+        }
+
+        grid.into()
+    }
+
+    fn tile_element<'a, Message: 'a>(&'a self, tile: &'a GridTile) -> Element<'a, Message> {
+        match &tile.item {
+            GridItem::Chart(_) => ChartWidget::new(Tile2DView {
+                tile,
+                theme: self.theme,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            GridItem::Chart3D(_) => ChartWidget::new(Tile3DView {
+                tile,
+                theme: self.theme,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            GridItem::Image(img) => {
+                let mut col = Column::new()
+                    .spacing(4)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                if !img.title.is_empty() {
+                    let [r, g, b] = self.theme.foreground;
+                    col = col.push(
+                        text(&img.title)
+                            .size(16)
+                            .color(Color::from_rgb8(r, g, b)),
+                    );
+                }
+
+                if let Some(handle) = &tile.image_handle {
+                    col = col.push(
+                        iced_image(handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .content_fit(ContentFit::Contain),
+                    );
+                }
+
+                if let Some([r, g, b]) = self.theme.background {
+                    container(col)
+                        .padding(6)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb8(r, g, b))),
+                            ..Default::default()
+                        })
+                        .into()
+                } else {
+                    container(col)
+                        .padding(6)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                }
             }
         }
     }
@@ -498,9 +924,22 @@ mod tests {
     use crate::model::{Series, Series3D, SeriesStyle};
 
     #[test]
-    fn mutators_return_typed_errors_and_preserve_getters() {
-        let chart = SingleChart::new("2D").add_series(Series::new(
+    fn rgb8_to_rgba8_bytes_sets_opaque_alpha() {
+        let rgba = rgb8_to_rgba8_bytes(&[10, 20, 30, 40, 50, 60]);
+        assert_eq!(&rgba[..], &[10, 20, 30, 255, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn mutators_return_typed_errors_and_isolate_tile_cache_invalidation() {
+        let chart0 = SingleChart::new("2D-0").add_series(Series::new(
             "s0",
+            SeriesStyle::Line {
+                width: 2,
+                color: None,
+            },
+        ));
+        let chart1 = SingleChart::new("2D-1").add_series(Series::new(
+            "s1",
             SeriesStyle::Line {
                 width: 2,
                 color: None,
@@ -516,22 +955,23 @@ mod tests {
         ));
         let img = RawImage::try_new("img", 2, 2, vec![128; 12]).expect("valid image");
 
-        let mut mc = MultiChart::new(vec![chart.into(), chart3d.into(), img.into()]);
-        assert_eq!(mc.len(), 3);
+        let mut mc = MultiChart::new(vec![chart0.into(), chart1.into(), chart3d.into(), img.into()]);
+        assert_eq!(mc.len(), 4);
         assert!(mc.chart(0).is_some());
-        assert!(mc.chart3d(1).is_some());
-        assert!(mc.image(2).is_some());
-        assert!(mc.chart(2).is_none());
+        assert!(mc.chart(1).is_some());
+        assert!(mc.chart3d(2).is_some());
+        assert!(mc.image(3).is_some());
+        assert!(mc.chart(3).is_none());
 
         // Typed errors
         assert_eq!(
             mc.push_to_series(99, 0, (1.0, 2.0)),
-            Err(CartesiusError::IndexOutOfBounds { idx: 99, len: 3 })
+            Err(CartesiusError::IndexOutOfBounds { idx: 99, len: 4 })
         );
         assert_eq!(
-            mc.push_to_series(2, 0, (1.0, 2.0)),
+            mc.push_to_series(3, 0, (1.0, 2.0)),
             Err(CartesiusError::WrongItemKind {
-                idx: 2,
+                idx: 3,
                 expected: "Chart"
             })
         );
@@ -543,14 +983,109 @@ mod tests {
                 len: 1
             })
         );
-        assert!(mc.set_image_data(2, vec![0; 5]).is_err());
+        assert!(mc.set_image_data(3, vec![0; 5]).is_err());
 
-        // Valid mutations
+        // Mutating tile 0 must ONLY invalidate tile 0's cache generation
+        let gen_before = (
+            mc.tile_cache_generation(0),
+            mc.tile_cache_generation(1),
+            mc.tile_cache_generation(2),
+            mc.tile_cache_generation(3),
+        );
         assert!(mc.push_to_series(0, 0, (1.0, 2.0)).is_ok());
-        assert!(mc.push_to_series_3d(1, 0, (1.0, 2.0, 3.0)).is_ok());
-        assert!(mc.set_image_data(2, vec![42; 12]).is_ok());
-        assert!(mc.update_chart(0, |c| c.title = "Updated".into()).is_ok());
-        assert_eq!(mc.chart(0).expect("chart 0").title, "Updated");
+        assert_eq!(mc.tile_cache_generation(0), Some(gen_before.0.unwrap() + 1));
+        assert_eq!(mc.tile_cache_generation(1), gen_before.1);
+        assert_eq!(mc.tile_cache_generation(2), gen_before.2);
+        assert_eq!(mc.tile_cache_generation(3), gen_before.3);
+
+        // Mutating image tile 3 only invalidates tile 3
+        assert!(mc.set_image_data(3, vec![42; 12]).is_ok());
+        assert_eq!(mc.tile_cache_generation(1), gen_before.1);
+        assert_eq!(mc.tile_cache_generation(3), Some(gen_before.3.unwrap() + 1));
+
+        // Updating theme invalidates all tiles
+        mc.set_theme(ChartTheme::dark());
+        assert_eq!(mc.theme(), ChartTheme::dark());
+        assert_eq!(mc.tile_cache_generation(1), Some(gen_before.1.unwrap() + 1));
+    }
+
+    #[test]
+    fn local_3d_mouse_interaction_is_isolated_per_tile() {
+        let mc = MultiChart::new(vec![Chart3D::new("Left 3D").into(), Chart3D::new("Right 3D").into()]);
+
+        let view0 = Tile3DView {
+            tile: &mc.tiles[0],
+            theme: mc.theme,
+        };
+        let mut state0 = Tile3DInteractionState::default();
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 300.0,
+        };
+        let inside_start = Cursor::Available(Point::new(100.0, 100.0));
+        let inside_moved = Point::new(150.0, 130.0);
+
+        // Press inside tile 0
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            inside_start,
+        );
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            <Tile3DView<'_> as Chart<()>>::mouse_interaction(&view0, &state0, bounds, inside_start),
+            Interaction::Grabbing
+        );
+
+        // Drag inside tile 0
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: inside_moved,
+            }),
+            bounds,
+            Cursor::Available(inside_moved),
+        );
+        assert_eq!(status, Status::Captured);
+
+        // Scroll zoom inside tile 0
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
+            }),
+            bounds,
+            Cursor::Available(inside_moved),
+        );
+        assert_eq!(status, Status::Captured);
+
+        // Release
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(inside_moved),
+        );
+        assert_eq!(status, Status::Captured);
+
+        // Tile 0 moved & zoomed; tile 1 stayed untouched!
+        let cam0 = mc.effective_3d_camera(0).expect("cam0");
+        let cam1 = mc.effective_3d_camera(1).expect("cam1");
+        assert!((cam0.0 - 0.5).abs() > 0.1);
+        assert!((cam0.1 - 0.5).abs() > 0.1);
+        assert!(cam0.2 > 0.7);
+        assert!((cam1.0 - 0.5).abs() < f64::EPSILON);
+        assert!((cam1.1 - 0.5).abs() < f64::EPSILON);
+        assert!((cam1.2 - 0.7).abs() < f64::EPSILON);
+        assert!(mc.tile_cache_generation(0).unwrap() >= 2);
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
     }
 
     #[test]
@@ -569,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_draw_chart_never_panics_on_edge_cases() {
+    fn headless_per_tile_draw_never_panics_on_edge_cases_and_dark_theme() {
         let log_chart = SingleChart::new("Log")
             .add_series(
                 Series::new(
@@ -599,44 +1134,87 @@ mod tests {
             )
             .log_scale(true, true);
 
-        let chart_3d = Chart3D::default().add_series(
-            Series3D::new(
-                "3d-line",
-                SeriesStyle::Line {
-                    width: 2,
-                    color: None,
-                },
+        let chart_3d = Chart3D::default()
+            .add_series(
+                Series3D::new(
+                    "3d-scatter",
+                    SeriesStyle::Scatter {
+                        radius: 4,
+                        filled: true,
+                        color: None,
+                    },
+                )
+                .with_points([
+                    Point3D::new(0.0, 0.0, 0.0),
+                    Point3D::new(f32::NAN, 1.0, 1.0),
+                    Point3D::new(1.0, 2.0, 3.0),
+                    Point3D::new(2.0, 3.0, 4.0),
+                ]),
             )
-            .with_points([
-                Point3D::new(0.0, 0.0, 0.0),
-                Point3D::new(f32::NAN, 1.0, 1.0),
-                Point3D::new(1.0, 2.0, 3.0),
-                Point3D::new(2.0, 3.0, 4.0),
-            ]),
-        );
+            .add_series(
+                Series3D::new(
+                    "3d-line",
+                    SeriesStyle::Line {
+                        width: 2,
+                        color: None,
+                    },
+                )
+                .with_points([
+                    Point3D::new(0.0, 0.0, 0.0),
+                    Point3D::new(f32::NAN, 1.0, 1.0),
+                    Point3D::new(1.0, 2.0, 3.0),
+                    Point3D::new(2.0, 3.0, 4.0),
+                ]),
+            );
 
-        let small_img = RawImage::try_new("Small", 16, 16, vec![200; 16 * 16 * 3]).expect("valid");
-        let mc = MultiChart::new(vec![log_chart.into(), chart_3d.into(), small_img.into()]);
+        let mc = MultiChart::new(vec![log_chart.into(), chart_3d.into()])
+            .with_theme(ChartTheme::dark());
 
-        // Render into a standard 640x480 in-memory bitmap
-        let mut buf = vec![0u8; 640 * 480 * 3];
+        // Render tile 0 (2D) headlessly
+        let mut buf2d = vec![0u8; 320 * 240 * 3];
         {
-            let root = BitMapBackend::with_buffer(&mut buf, (640, 480)).into_drawing_area();
-            <MultiChart as Chart<()>>::draw_chart(&mc, &(), root);
+            let root = BitMapBackend::with_buffer(&mut buf2d, (320, 240)).into_drawing_area();
+            let view = Tile2DView {
+                tile: &mc.tiles[0],
+                theme: mc.theme,
+            };
+            <Tile2DView<'_> as Chart<()>>::draw_chart(&view, &(), root);
         }
-        assert_eq!(mc.redraw_count(), 1);
+        assert_eq!(mc.tile_redraw_count(0), Some(1));
+        assert_eq!(mc.tile_redraw_count(1), Some(0));
 
-        // Render into tiny 40x40 and 80x80 buffers (triggers root and per-tile size guards)
+        // Render tile 1 (3D) headlessly
+        let mut buf3d = vec![0u8; 320 * 240 * 3];
+        {
+            let root = BitMapBackend::with_buffer(&mut buf3d, (320, 240)).into_drawing_area();
+            let view = Tile3DView {
+                tile: &mc.tiles[1],
+                theme: mc.theme,
+            };
+            <Tile3DView<'_> as Chart<()>>::draw_chart(
+                &view,
+                &Tile3DInteractionState::default(),
+                root,
+            );
+        }
+        assert_eq!(mc.tile_redraw_count(0), Some(1));
+        assert_eq!(mc.tile_redraw_count(1), Some(1));
+        assert_eq!(mc.redraw_count(), 2);
+
+        // Tiny tile guard (< 60px) does not panic
         let mut tiny = vec![0u8; 40 * 40 * 3];
         {
             let root = BitMapBackend::with_buffer(&mut tiny, (40, 40)).into_drawing_area();
-            <MultiChart as Chart<()>>::draw_chart(&mc, &(), root);
+            let view = Tile3DView {
+                tile: &mc.tiles[1],
+                theme: mc.theme,
+            };
+            <Tile3DView<'_> as Chart<()>>::draw_chart(
+                &view,
+                &Tile3DInteractionState::default(),
+                root,
+            );
         }
-        let mut small = vec![0u8; 80 * 80 * 3];
-        {
-            let root = BitMapBackend::with_buffer(&mut small, (80, 80)).into_drawing_area();
-            <MultiChart as Chart<()>>::draw_chart(&mc, &(), root);
-        }
-        assert_eq!(mc.redraw_count(), 3);
+        assert_eq!(mc.tile_redraw_count(1), Some(2));
     }
 }

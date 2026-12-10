@@ -5,6 +5,7 @@ use plotters::prelude::*;
 
 use crate::layout::{default_log_keys_f32, resolve_2d_bounds, split_and_clip_polyline};
 use crate::model::{Series, SeriesStyle, SingleChart};
+use crate::theme::ChartTheme;
 
 macro_rules! with_chart_ctx {
     ($builder:expr, $xr:expr, $yr:expr, $logx:expr, $logy:expr, $xkeys:expr, $ykeys:expr, |$ctx:ident| $body:block) => {{
@@ -59,16 +60,24 @@ macro_rules! with_chart_ctx {
     }};
 }
 
-/// Renders a single 2D chart into `area` without panicking on backend or bounds errors.
+/// Renders a single 2D chart into `area` using `theme` without panicking on backend or bounds errors.
 pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     single_chart: &SingleChart,
     area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
 ) {
+    if let Some(bg) = theme.background_rgb()
+        && let Err(err) = area.fill(&bg)
+    {
+        tracing::warn!(?err, "failed to fill 2D chart background");
+    }
+
     let ((xmin, xmax), (ymin, ymax)) = resolve_2d_bounds(single_chart);
+    let fg = theme.foreground_rgb();
 
     let mut cb = ChartBuilder::on(area);
     if !single_chart.title.is_empty() {
-        cb.caption(&single_chart.title, ("sans-serif", 18));
+        cb.caption(&single_chart.title, ("sans-serif", 18).into_font().color(&fg));
     }
 
     let x_margin = if single_chart.x_axis_label.is_some() {
@@ -102,8 +111,11 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
             }
 
             if let Err(err) = mesh
-                .axis_desc_style(("sans-serif", 15))
-                .light_line_style(BLACK.mix(0.12))
+                .axis_style(fg)
+                .label_style(("sans-serif", 12).into_font().color(&fg))
+                .axis_desc_style(("sans-serif", 15).into_font().color(&fg))
+                .bold_line_style(theme.grid_rgba())
+                .light_line_style(theme.grid_rgba())
                 .draw()
             {
                 tracing::warn!(?err, "failed to draw 2D chart mesh");
@@ -125,8 +137,9 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
             if has_legend
                 && let Err(err) = chart
                     .configure_series_labels()
-                    .border_style(BLACK.mix(0.5))
-                    .background_style(WHITE.mix(0.9))
+                    .label_font(("sans-serif", 12).into_font().color(&fg))
+                    .border_style(theme.legend_border_rgba())
+                    .background_style(theme.legend_bg_rgba())
                     .position(SeriesLabelPosition::UpperRight)
                     .draw()
             {

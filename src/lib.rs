@@ -1,12 +1,16 @@
 //! A lightweight, cache-friendly multi-chart grid widget built on top of `iced` and `plotters-iced`.
 //!
 //! `cartesius` supports 2D line and scatter/bubble charts (including logarithmic scales),
-//! 3D line and scatter charts, and raw RGB8 images arranged automatically in a near-square grid.
+//! interactive depth-sorted 3D line and scatter charts (per-tile mouse drag to rotate & wheel to zoom),
+//! GPU-accelerated raw RGB8 images, and configurable light/dark [`ChartTheme`] styling.
+//!
+//! Each tile owns its own canvas cache (or GPU texture handle for images), so updating a single
+//! live series never forces unrelated static tiles to redraw.
 //!
 //! # Quick Example
 //!
 //! ```
-//! use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
+//! use cartesius::{ChartTheme, GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
 //!
 //! let mut series = Series::new(
 //!     "sin(x)",
@@ -27,7 +31,7 @@
 //!     .x_label("x")
 //!     .y_label("sin(x)");
 //!
-//! let grid = MultiChart::new(vec![GridItem::from(chart)]);
+//! let grid = MultiChart::new(vec![GridItem::from(chart)]).with_theme(ChartTheme::light());
 //! assert_eq!(grid.len(), 1);
 //! ```
 
@@ -39,8 +43,8 @@ mod model;
 mod multi_chart;
 mod render_2d;
 mod render_3d;
-mod render_image;
 mod runner;
+mod theme;
 
 pub use error::CartesiusError;
 pub use model::{
@@ -49,3 +53,4 @@ pub use model::{
 };
 pub use multi_chart::MultiChart;
 pub use runner::run_static;
+pub use theme::ChartTheme;

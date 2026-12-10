@@ -1,40 +1,70 @@
 # cartesius
 
 A lightweight, cache-friendly **multi-chart grid widget** for Rust built on top of
-[`iced`](https://github.com/iced-rs/iced) and [`plotters-iced`](https://github.com/plotters-rs/plotters-iced).
+[`iced`](https://github.com/iced-rs/iced) (`0.13.1`) and [`plotters-iced`](https://github.com/plotters-rs/plotters-iced).
 
-`cartesius` arranges 2D charts, 3D charts, and raw RGB8 images in an automatic near-square grid that embeds directly into any `iced` view.
+`cartesius` arranges 2D charts, interactive depth-sorted 3D charts, and GPU-accelerated RGB8 images
+in an automatic near-square grid that embeds directly into any `iced` view.
 
 ---
 
 ## Highlights
 
-- **Heterogeneous grid (`GridItem`)** – combine 2D line/scatter plots (`SingleChart`), 3D plots (`Chart3D`), and raw RGB8 buffers (`RawImage`) in one `MultiChart`.
+- **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or GPU texture handle for images), so live updates to one series never force static sibling tiles to redraw.
+- **GPU-accelerated images** – `GridItem::Image` uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required).
+- **Interactive depth-sorted 3D charts** – back-to-front painter's sorting for 3D scatter plots plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
+- **Light & dark themes** – configurable `ChartTheme` (`ChartTheme::light()`, `ChartTheme::dark()`, or custom RGB palettes) across 2D charts, 3D charts, and image tiles.
 - **Logarithmic & manual axes** – supports linear and logarithmic X/Y scaling with safe multiplicative padding, custom log tick key points, and validated axis bounds.
 - **Sliding-window series** – both `Series` (2D) and `Series3D` (3D) support bounded `VecDeque` windows for live streaming data.
-- **Cache-aware mutations** – encapsulated state with read-only getters (`chart`, `chart3d`, `image`) and cache-invalidating mutators returning typed `Result<_, CartesiusError>`.
-- **Zero-boilerplate standalone viewer** – `run_static(title, multi_chart)` launches a window in a single call.
+- **Cache-aware typed API** – read-only getters (`chart`, `chart3d`, `image`) and cache-invalidating mutators returning `Result<_, CartesiusError>`.
 
 ---
 
 ## Installation
 
-Add `cartesius` and `iced` to your `Cargo.toml` (targets **Rust 1.85 / Edition 2024**):
+Add `cartesius` to your `Cargo.toml` (targets **Rust 1.85 / Edition 2024**):
 
 ```toml
 [dependencies]
-cartesius = "0.2.2"
-iced = { version = "0.13.1", features = ["canvas"] }
+cartesius = "0.2.3"
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
+```
+
+If your application uses timers or subscriptions (such as `iced::time::every`), enable `iced`'s `"tokio"` feature as well:
+
+```toml
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
+```
+
+### Crate Dependencies Reference
+
+`cartesius` itself depends on the following crates (from this repository's `Cargo.toml`):
+
+```toml
+[dependencies]
+bytes = "1"
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
+plotters = "0.3.7"
+plotters-iced = "0.11.0"
+thiserror = "2.0"
+tracing = "0.1"
+
+[dev-dependencies]
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
+rand = "0.10"
+spline-approx = "0.3"
 ```
 
 ---
 
 ## Quick Start
 
-### Static window
+### Static window (with built-in 3D mouse interaction)
 
 ```rust
-use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart, run_static};
+use cartesius::{
+    ChartTheme, GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart, run_static,
+};
 
 fn main() -> iced::Result {
     let points = (0..=200).map(|i| {
@@ -56,7 +86,7 @@ fn main() -> iced::Result {
         .x_label("x")
         .y_label("sin(x)");
 
-    let grid = MultiChart::new(vec![GridItem::from(chart)]);
+    let grid = MultiChart::new(vec![GridItem::from(chart)]).with_theme(ChartTheme::light());
     run_static("Cartesius Demo", grid)
 }
 ```
@@ -69,7 +99,7 @@ use iced::widget::container;
 use iced::{Element, Length};
 
 fn push_sample(grid: &mut MultiChart, x: f32, y: f32) -> Result<(), CartesiusError> {
-    // Automatically invalidates the internal canvas cache
+    // Invalidates only tile 0's canvas cache
     grid.push_to_series(0, 0, PointData::new(x, y))
 }
 
@@ -79,6 +109,45 @@ fn view_grid<'a, Message: 'a>(grid: &'a MultiChart) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+```
+
+---
+
+## Interactive 3D View
+
+Every `Chart3D` tile is **interactive out of the box** — including inside `run_static` — with no boilerplate event subscriptions required:
+
+- **Mouse rotation (left-click + drag):** Drag inside any 3D chart tile to rotate that tile independently (`yaw` wraps smoothly across `[0, 2π)` and `pitch` is clamped to prevent flipping upside down). The cursor automatically switches between `Grab` and `Grabbing`.
+- **Scroll-wheel zoom:** Scroll over a 3D chart tile to zoom in or out (`scale` is clamped to `0.2..=3.0`).
+- **Per-tile isolation:** Rotating or zooming one 3D chart invalidates only that tile's cache; sibling 2D charts, 3D charts, and images stay cached.
+- **Depth-sorted markers:** 3D scatter points are sorted back-to-front along the camera view direction so nearer points always render in front of farther ones.
+- **Programmatic camera control:** Combine mouse interaction with `MultiChart::rotate_3d(idx, delta_yaw, delta_pitch)`, `MultiChart::rotate_all_3d(...)`, `MultiChart::effective_3d_camera(idx)`, and `MultiChart::reset_3d_view(idx)`.
+
+```rust
+use cartesius::{Chart3D, GridItem, MultiChart, Point3D, Series3D, SeriesStyle, run_static};
+
+fn main() -> iced::Result {
+    let mut helix = Series3D::new(
+        "3D Helix",
+        SeriesStyle::Scatter {
+            radius: 4,
+            filled: true,
+            color: None,
+        },
+    );
+
+    for i in 0..100 {
+        let t = i as f32 / 5.0;
+        helix.push_point(Point3D::new(t.cos(), t.sin(), t));
+    }
+
+    let chart_3d = Chart3D::new("Drag to Rotate / Scroll to Zoom")
+        .add_series(helix)
+        .view_orientation(0.5, 0.5)
+        .labels("X", "Y", "Z");
+
+    run_static("Interactive 3D", MultiChart::new(vec![GridItem::from(chart_3d)]))
 }
 ```
 
@@ -102,14 +171,15 @@ cargo run --example scatter3d_rotate
 
 | Type | Purpose |
 | :--- | :--- |
+| `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color and pixel radius. |
 | `SeriesStyle` | `Line { width, color }` or `Scatter { radius, filled, color }`. |
 | `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`). |
 | `SingleChart` | 2D Cartesian chart with title, axis labels, linear/log axes, and manual or auto-scaled bounds. |
-| `Chart3D` | 3D Cartesian chart with camera `pitch`, `yaw`, and `scale` (defaults to `0.5`, `0.5`, `0.7`). |
-| `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`. |
+| `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers, and local mouse drag/zoom. |
+| `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |
-| `MultiChart` | Auto-layout grid widget with read-only getters (`chart`, `chart3d`, `image`), closure mutators (`update_chart`, `update_chart3d`, `update_image`), series/image update helpers, and `rotate_all_3d`. |
+| `MultiChart` | Auto-layout grid widget with per-tile caches, theme support, read-only getters, closure mutators (`update_chart`, `update_chart3d`, `update_image`), series/image update helpers, `rotate_3d`, `rotate_all_3d`, and `reset_3d_view`. |
 | `CartesiusError` | Typed error enum returned by fallible constructors and mutators. |
 
 ---

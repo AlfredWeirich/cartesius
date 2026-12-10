@@ -1,6 +1,6 @@
 [package]
 name = "cartesius"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.85"
 
@@ -13,14 +13,14 @@ license = "MIT OR Apache-2.0"
 exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]
 
 [dependencies]
-iced = { version = "0.13.1", features = ["canvas"] }
-image = "0.25"
+bytes = "1"
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
 plotters = "0.3.7"
 plotters-iced = "0.11.0"
 thiserror = "2.0"
 tracing = "0.1"
 
 [dev-dependencies]
-iced = { version = "0.13.1", features = ["canvas", "tokio"] }
+iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
 rand = "0.10"
 spline-approx = "0.3"

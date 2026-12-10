@@ -1,0 +1,78 @@
+//! Domain-specific error types for `cartesius`.
+
+/// Errors returned by `cartesius` constructors and mutators.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CartesiusError {
+    /// A grid item index was outside the bounds of [`crate::MultiChart`].
+    #[error("grid item index {idx} out of bounds (len: {len})")]
+    IndexOutOfBounds {
+        /// Requested item index.
+        idx: usize,
+        /// Current number of grid items.
+        len: usize,
+    },
+
+    /// The grid item at `idx` was of a different variant than expected.
+    #[error("grid item at index {idx} has unexpected kind (expected {expected})")]
+    WrongItemKind {
+        /// Requested item index.
+        idx: usize,
+        /// Expected grid item kind name.
+        expected: &'static str,
+    },
+
+    /// The requested series index does not exist in the target chart.
+    #[error("series index {series_idx} not found in chart {chart_idx} (len: {len})")]
+    SeriesNotFound {
+        /// Target chart index in the grid.
+        chart_idx: usize,
+        /// Requested series index.
+        series_idx: usize,
+        /// Number of series currently present in the chart.
+        len: usize,
+    },
+
+    /// Image dimensions are zero or overflow `usize` byte calculations.
+    #[error("invalid RGB image dimensions: {width}x{height}")]
+    InvalidImageDimensions {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+    },
+
+    /// The supplied RGB8 pixel buffer length does not match `width * height * 3`.
+    #[error(
+        "invalid RGB image buffer length for {width}x{height}: expected {expected} bytes, got {actual}"
+    )]
+    InvalidImageBuffer {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+        /// Expected byte length (`width * height * 3`).
+        expected: usize,
+        /// Actual byte length supplied.
+        actual: usize,
+    },
+
+    /// An axis range is non-finite or satisfies `min >= max`.
+    #[error("invalid axis range [{min}, {max}]: bounds must be finite with min < max")]
+    InvalidAxisRange {
+        /// Lower bound.
+        min: f32,
+        /// Upper bound.
+        max: f32,
+    },
+
+    /// A logarithmic axis range contains non-positive bounds (`<= 0.0`).
+    #[error(
+        "invalid logarithmic axis range [{min}, {max}]: bounds must be finite, strictly positive, and min < max"
+    )]
+    InvalidLogAxisRange {
+        /// Lower bound.
+        min: f32,
+        /// Upper bound.
+        max: f32,
+    },
+}

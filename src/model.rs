@@ -1,0 +1,854 @@
+//! Core data structures for 2D charts, 3D charts, and raw RGB8 images.
+
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+
+use crate::error::CartesiusError;
+
+/// Computes the expected byte length (`width * height * 3`) of an RGB8 pixel buffer
+/// without risking `u32` multiplication overflow.
+///
+/// Returns `None` if the multiplication overflows `usize`.
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::expected_rgb_len;
+///
+/// assert_eq!(expected_rgb_len(100, 50), Some(15_000));
+/// assert_eq!(expected_rgb_len(u32::MAX, u32::MAX), None);
+/// ```
+#[must_use]
+pub fn expected_rgb_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)
+}
+
+/// A validated raw RGB8 image buffer displayed inside a [`crate::MultiChart`] tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawImage {
+    /// Optional caption drawn above the image.
+    pub title: String,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RawImage {
+    /// Creates a new validated RGB8 image buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] if `width == 0`, `height == 0`,
+    /// or `width * height * 3` overflows `usize`.
+    /// Returns [`CartesiusError::InvalidImageBuffer`] if `pixels.len() != width * height * 3`.
+    pub fn try_new(
+        title: impl Into<String>,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, CartesiusError> {
+        if width == 0 || height == 0 {
+            return Err(CartesiusError::InvalidImageDimensions { width, height });
+        }
+        let expected = expected_rgb_len(width, height)
+            .ok_or(CartesiusError::InvalidImageDimensions { width, height })?;
+        if pixels.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width,
+                height,
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        Ok(Self {
+            title: title.into(),
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Returns the image width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the image height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the underlying RGB8 pixel slice.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Replaces the RGB8 pixel buffer after validating its byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] on overflow or
+    /// [`CartesiusError::InvalidImageBuffer`] if `new_pixels.len()` does not match
+    /// `width * height * 3`.
+    pub fn set_pixels(&mut self, new_pixels: Vec<u8>) -> Result<(), CartesiusError> {
+        let expected = expected_rgb_len(self.width, self.height).ok_or(
+            CartesiusError::InvalidImageDimensions {
+                width: self.width,
+                height: self.height,
+            },
+        )?;
+        if new_pixels.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width: self.width,
+                height: self.height,
+                expected,
+                actual: new_pixels.len(),
+            });
+        }
+        self.pixels = new_pixels;
+        Ok(())
+    }
+}
+
+/// Data for a single point in a 2D plot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointData {
+    /// Horizontal coordinate.
+    pub x: f32,
+    /// Vertical coordinate.
+    pub y: f32,
+    /// Optional per-point RGB color override (used by scatter series).
+    pub color: Option<[u8; 3]>,
+    /// Optional per-point marker radius override in pixels (used by scatter series).
+    pub radius: Option<u32>,
+}
+
+impl PointData {
+    /// Creates a new 2D point without per-point style overrides.
+    #[must_use]
+    pub fn new(x: f32, y: f32) -> Self {
+        Self {
+            x,
+            y,
+            color: None,
+            radius: None,
+        }
+    }
+
+    /// Sets an RGB color override for this point.
+    #[must_use]
+    pub fn with_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.color = Some([r, g, b]);
+        self
+    }
+
+    /// Sets a marker radius override (in pixels) for this point.
+    #[must_use]
+    pub fn with_radius(mut self, radius: u32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+}
+
+impl From<(f32, f32)> for PointData {
+    fn from((x, y): (f32, f32)) -> Self {
+        Self::new(x, y)
+    }
+}
+
+/// Data for a single point in a 3D plot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point3D {
+    /// X coordinate.
+    pub x: f32,
+    /// Y coordinate.
+    pub y: f32,
+    /// Z coordinate.
+    pub z: f32,
+    /// Optional per-point RGB color override (used by 3D scatter series).
+    pub color: Option<[u8; 3]>,
+    /// Optional per-point marker radius override in pixels (used by 3D scatter series).
+    pub radius: Option<u32>,
+}
+
+impl Point3D {
+    /// Creates a new 3D point without per-point style overrides.
+    #[must_use]
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            color: None,
+            radius: None,
+        }
+    }
+
+    /// Sets an RGB color override for this point.
+    #[must_use]
+    pub fn with_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.color = Some([r, g, b]);
+        self
+    }
+
+    /// Sets a marker radius override (in pixels) for this point.
+    #[must_use]
+    pub fn with_radius(mut self, radius: u32) -> Self {
+        self.radius = Some(radius);
+        self
+    }
+}
+
+impl From<(f32, f32, f32)> for Point3D {
+    fn from((x, y, z): (f32, f32, f32)) -> Self {
+        Self::new(x, y, z)
+    }
+}
+
+/// Visual representation of a 2D or 3D data series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesStyle {
+    /// Connected polyline segments.
+    Line {
+        /// Stroke width in pixels.
+        width: u32,
+        /// Optional RGB color; if `None`, a palette color is chosen automatically.
+        color: Option<[u8; 3]>,
+    },
+    /// Individual circular markers (scatter / bubble plot).
+    Scatter {
+        /// Default marker radius in pixels (overridable per point).
+        radius: u32,
+        /// Whether markers are filled (`true`) or outlined (`false`).
+        filled: bool,
+        /// Optional default RGB color; if `None`, a palette color is chosen automatically.
+        color: Option<[u8; 3]>,
+    },
+}
+
+impl SeriesStyle {
+    /// Returns the optional RGB color configured on this style.
+    #[must_use]
+    pub(crate) fn color(&self) -> Option<[u8; 3]> {
+        match *self {
+            Self::Line { color, .. } | Self::Scatter { color, .. } => color,
+        }
+    }
+
+    /// Updates the RGB color configured on this style.
+    pub(crate) fn set_color(&mut self, new_color: Option<[u8; 3]>) {
+        match self {
+            Self::Line { color, .. } | Self::Scatter { color, .. } => *color = new_color,
+        }
+    }
+}
+
+/// A 2D data series with optional sliding-window capacity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series {
+    /// Legend label for the series (empty labels are omitted from the legend).
+    pub label: String,
+    points: VecDeque<PointData>,
+    window_len: Option<NonZeroUsize>,
+    /// Visual style used to render this series.
+    pub style: SeriesStyle,
+}
+
+impl Series {
+    /// Creates an empty 2D series with no sliding-window cap.
+    #[must_use]
+    pub fn new(label: impl Into<String>, style: SeriesStyle) -> Self {
+        Self {
+            label: label.into(),
+            points: VecDeque::new(),
+            window_len: None,
+            style,
+        }
+    }
+
+    /// Populates the series with initial points, applying any configured window limit.
+    #[must_use]
+    pub fn with_points(mut self, points: impl IntoIterator<Item = impl Into<PointData>>) -> Self {
+        self.set_points(points);
+        self
+    }
+
+    /// Sets a sliding-window length (`0` disables the window) and trims excess older points.
+    #[must_use]
+    pub fn with_window(mut self, len: usize) -> Self {
+        self.set_window_len(NonZeroUsize::new(len));
+        self
+    }
+
+    /// Sets an explicit optional non-zero sliding-window length and trims excess older points.
+    #[must_use]
+    pub fn with_window_len(mut self, len: Option<NonZeroUsize>) -> Self {
+        self.set_window_len(len);
+        self
+    }
+
+    /// Overrides the series RGB color.
+    #[must_use]
+    pub fn with_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.style.set_color(Some([r, g, b]));
+        self
+    }
+
+    /// Returns a read-only reference to the stored points.
+    #[must_use]
+    pub fn points(&self) -> &VecDeque<PointData> {
+        &self.points
+    }
+
+    /// Returns the configured sliding-window length, if any.
+    #[must_use]
+    pub fn window_len(&self) -> Option<NonZeroUsize> {
+        self.window_len
+    }
+
+    /// Updates the sliding-window length and immediately trims any excess older points.
+    pub fn set_window_len(&mut self, len: Option<NonZeroUsize>) {
+        self.window_len = len;
+        self.trim_window();
+    }
+
+    /// Appends a single point and trims oldest points to uphold `window_len`.
+    pub fn push_point(&mut self, point: impl Into<PointData>) {
+        self.points.push_back(point.into());
+        self.trim_window();
+    }
+
+    /// Replaces all points in the series and trims oldest points to uphold `window_len`.
+    pub fn set_points(&mut self, points: impl IntoIterator<Item = impl Into<PointData>>) {
+        self.points = points.into_iter().map(Into::into).collect();
+        self.trim_window();
+    }
+
+    fn trim_window(&mut self) {
+        if let Some(limit) = self.window_len {
+            let limit = limit.get();
+            if self.points.len() > limit {
+                self.points.drain(..self.points.len() - limit);
+            }
+        }
+    }
+}
+
+/// A 3D data series with optional sliding-window capacity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Series3D {
+    /// Legend label for the series (empty labels are omitted from the legend).
+    pub label: String,
+    points: VecDeque<Point3D>,
+    window_len: Option<NonZeroUsize>,
+    /// Visual style used to render this series.
+    pub style: SeriesStyle,
+}
+
+impl Series3D {
+    /// Creates an empty 3D series with no sliding-window cap.
+    #[must_use]
+    pub fn new(label: impl Into<String>, style: SeriesStyle) -> Self {
+        Self {
+            label: label.into(),
+            points: VecDeque::new(),
+            window_len: None,
+            style,
+        }
+    }
+
+    /// Populates the 3D series with initial points, applying any configured window limit.
+    #[must_use]
+    pub fn with_points(mut self, points: impl IntoIterator<Item = impl Into<Point3D>>) -> Self {
+        self.set_points(points);
+        self
+    }
+
+    /// Sets a sliding-window length (`0` disables the window) and trims excess older points.
+    #[must_use]
+    pub fn with_window(mut self, len: usize) -> Self {
+        self.set_window_len(NonZeroUsize::new(len));
+        self
+    }
+
+    /// Sets an explicit optional non-zero sliding-window length and trims excess older points.
+    #[must_use]
+    pub fn with_window_len(mut self, len: Option<NonZeroUsize>) -> Self {
+        self.set_window_len(len);
+        self
+    }
+
+    /// Overrides the series RGB color.
+    #[must_use]
+    pub fn with_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.style.set_color(Some([r, g, b]));
+        self
+    }
+
+    /// Returns a read-only reference to the stored 3D points.
+    #[must_use]
+    pub fn points(&self) -> &VecDeque<Point3D> {
+        &self.points
+    }
+
+    /// Returns the configured sliding-window length, if any.
+    #[must_use]
+    pub fn window_len(&self) -> Option<NonZeroUsize> {
+        self.window_len
+    }
+
+    /// Updates the sliding-window length and immediately trims any excess older points.
+    pub fn set_window_len(&mut self, len: Option<NonZeroUsize>) {
+        self.window_len = len;
+        self.trim_window();
+    }
+
+    /// Appends a single 3D point and trims oldest points to uphold `window_len`.
+    pub fn push_point(&mut self, point: impl Into<Point3D>) {
+        self.points.push_back(point.into());
+        self.trim_window();
+    }
+
+    /// Replaces all 3D points in the series and trims oldest points to uphold `window_len`.
+    pub fn set_points(&mut self, points: impl IntoIterator<Item = impl Into<Point3D>>) {
+        self.points = points.into_iter().map(Into::into).collect();
+        self.trim_window();
+    }
+
+    fn trim_window(&mut self) {
+        if let Some(limit) = self.window_len {
+            let limit = limit.get();
+            if self.points.len() > limit {
+                self.points.drain(..self.points.len() - limit);
+            }
+        }
+    }
+}
+
+/// Configuration and data for a 2D Cartesian chart tile.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SingleChart {
+    /// Optional caption drawn at the top of the chart.
+    pub title: String,
+    /// Data series rendered inside this chart.
+    pub series: Vec<Series>,
+    /// Optional X-axis description label.
+    pub x_axis_label: Option<String>,
+    /// Optional Y-axis description label.
+    pub y_axis_label: Option<String>,
+    log_x: bool,
+    log_y: bool,
+    log_x_key_points: Option<Vec<f32>>,
+    log_y_key_points: Option<Vec<f32>>,
+    x_min: Option<f32>,
+    x_max: Option<f32>,
+    y_min: Option<f32>,
+    y_max: Option<f32>,
+}
+
+impl SingleChart {
+    /// Creates a new empty 2D chart with the given title.
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Replaces the chart's series list.
+    #[must_use]
+    pub fn series(mut self, series: Vec<Series>) -> Self {
+        self.series = series;
+        self
+    }
+
+    /// Appends a single series to the chart.
+    #[must_use]
+    pub fn add_series(mut self, series: Series) -> Self {
+        self.series.push(series);
+        self
+    }
+
+    /// Sets the X-axis description label.
+    #[must_use]
+    pub fn x_label(mut self, label: impl Into<String>) -> Self {
+        self.x_axis_label = Some(label.into());
+        self
+    }
+
+    /// Sets the Y-axis description label.
+    #[must_use]
+    pub fn y_label(mut self, label: impl Into<String>) -> Self {
+        self.y_axis_label = Some(label.into());
+        self
+    }
+
+    /// Enables or disables logarithmic scaling for the X and Y axes.
+    #[must_use]
+    pub fn log_scale(mut self, x: bool, y: bool) -> Self {
+        self.log_x = x;
+        self.log_y = y;
+        self
+    }
+
+    /// Sets custom tick key points for logarithmic axes.
+    #[must_use]
+    pub fn log_keys(mut self, x_keys: Option<Vec<f32>>, y_keys: Option<Vec<f32>>) -> Self {
+        self.log_x_key_points = x_keys;
+        self.log_y_key_points = y_keys;
+        self
+    }
+
+    /// Sets a validated manual X-axis range `[min, max]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidAxisRange`] if bounds are non-finite or `min >= max`,
+    /// or [`CartesiusError::InvalidLogAxisRange`] if `log_x` is enabled and `min <= 0.0`.
+    pub fn try_with_x_range(mut self, min: f32, max: f32) -> Result<Self, CartesiusError> {
+        validate_axis_range(min, max, self.log_x)?;
+        self.x_min = Some(min);
+        self.x_max = Some(max);
+        Ok(self)
+    }
+
+    /// Sets a validated manual Y-axis range `[min, max]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidAxisRange`] if bounds are non-finite or `min >= max`,
+    /// or [`CartesiusError::InvalidLogAxisRange`] if `log_y` is enabled and `min <= 0.0`.
+    pub fn try_with_y_range(mut self, min: f32, max: f32) -> Result<Self, CartesiusError> {
+        validate_axis_range(min, max, self.log_y)?;
+        self.y_min = Some(min);
+        self.y_max = Some(max);
+        Ok(self)
+    }
+
+    /// Sets an optional lower bound for the X axis (upper bound remains auto-scaled unless also set).
+    #[must_use]
+    pub fn with_x_min(mut self, min: f32) -> Self {
+        self.x_min = Some(min);
+        self
+    }
+
+    /// Sets an optional upper bound for the X axis (lower bound remains auto-scaled unless also set).
+    #[must_use]
+    pub fn with_x_max(mut self, max: f32) -> Self {
+        self.x_max = Some(max);
+        self
+    }
+
+    /// Sets an optional lower bound for the Y axis (upper bound remains auto-scaled unless also set).
+    #[must_use]
+    pub fn with_y_min(mut self, min: f32) -> Self {
+        self.y_min = Some(min);
+        self
+    }
+
+    /// Sets an optional upper bound for the Y axis (lower bound remains auto-scaled unless also set).
+    #[must_use]
+    pub fn with_y_max(mut self, max: f32) -> Self {
+        self.y_max = Some(max);
+        self
+    }
+
+    /// Returns whether logarithmic scaling is enabled on the X axis.
+    #[must_use]
+    pub fn log_x(&self) -> bool {
+        self.log_x
+    }
+
+    /// Returns whether logarithmic scaling is enabled on the Y axis.
+    #[must_use]
+    pub fn log_y(&self) -> bool {
+        self.log_y
+    }
+
+    /// Returns the custom logarithmic key points for the X axis, if configured.
+    #[must_use]
+    pub fn log_x_key_points(&self) -> Option<&[f32]> {
+        self.log_x_key_points.as_deref()
+    }
+
+    /// Returns the custom logarithmic key points for the Y axis, if configured.
+    #[must_use]
+    pub fn log_y_key_points(&self) -> Option<&[f32]> {
+        self.log_y_key_points.as_deref()
+    }
+
+    /// Returns the manual lower X bound, if configured.
+    #[must_use]
+    pub fn x_min(&self) -> Option<f32> {
+        self.x_min
+    }
+
+    /// Returns the manual upper X bound, if configured.
+    #[must_use]
+    pub fn x_max(&self) -> Option<f32> {
+        self.x_max
+    }
+
+    /// Returns the manual lower Y bound, if configured.
+    #[must_use]
+    pub fn y_min(&self) -> Option<f32> {
+        self.y_min
+    }
+
+    /// Returns the manual upper Y bound, if configured.
+    #[must_use]
+    pub fn y_max(&self) -> Option<f32> {
+        self.y_max
+    }
+}
+
+fn validate_axis_range(min: f32, max: f32, is_log: bool) -> Result<(), CartesiusError> {
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        return Err(if is_log {
+            CartesiusError::InvalidLogAxisRange { min, max }
+        } else {
+            CartesiusError::InvalidAxisRange { min, max }
+        });
+    }
+    if is_log && min <= 0.0 {
+        return Err(CartesiusError::InvalidLogAxisRange { min, max });
+    }
+    Ok(())
+}
+
+/// Configuration and data for an interactive 3D Cartesian chart tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chart3D {
+    /// Optional caption drawn at the top of the 3D chart.
+    pub title: String,
+    /// 3D data series rendered inside this chart.
+    pub series: Vec<Series3D>,
+    /// Optional X-axis label.
+    pub x_label: Option<String>,
+    /// Optional Y-axis label.
+    pub y_label: Option<String>,
+    /// Optional Z-axis label.
+    pub z_label: Option<String>,
+    /// Camera pitch angle in radians.
+    pub pitch: f64,
+    /// Camera yaw angle in radians.
+    pub yaw: f64,
+    /// Projection scale factor (defaults to `0.7`).
+    pub scale: f64,
+}
+
+impl Default for Chart3D {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            series: Vec::new(),
+            x_label: None,
+            y_label: None,
+            z_label: None,
+            pitch: 0.5,
+            yaw: 0.5,
+            scale: 0.7,
+        }
+    }
+}
+
+impl Chart3D {
+    /// Creates a new empty 3D chart with default orientation (`pitch = 0.5`, `yaw = 0.5`, `scale = 0.7`).
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Replaces the 3D chart's series list.
+    #[must_use]
+    pub fn series(mut self, series: Vec<Series3D>) -> Self {
+        self.series = series;
+        self
+    }
+
+    /// Appends a single 3D series to the chart.
+    #[must_use]
+    pub fn add_series(mut self, series: Series3D) -> Self {
+        self.series.push(series);
+        self
+    }
+
+    /// Sets axis labels for the X, Y, and Z axes.
+    #[must_use]
+    pub fn labels(
+        mut self,
+        x: impl Into<String>,
+        y: impl Into<String>,
+        z: impl Into<String>,
+    ) -> Self {
+        self.x_label = Some(x.into());
+        self.y_label = Some(y.into());
+        self.z_label = Some(z.into());
+        self
+    }
+
+    /// Sets the camera pitch and yaw angles in radians.
+    #[must_use]
+    pub fn view_orientation(mut self, pitch: f64, yaw: f64) -> Self {
+        self.pitch = pitch;
+        self.yaw = yaw;
+        self
+    }
+
+    /// Sets the 3D projection scale factor (clamped to strictly positive values).
+    #[must_use]
+    pub fn with_scale(mut self, scale: f64) -> Self {
+        self.scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            0.7
+        };
+        self
+    }
+}
+
+/// A single tile inside a [`crate::MultiChart`] grid.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridItem {
+    /// A 2D Cartesian chart.
+    Chart(SingleChart),
+    /// A 3D Cartesian chart.
+    Chart3D(Chart3D),
+    /// A raw RGB8 image.
+    Image(RawImage),
+}
+
+impl From<SingleChart> for GridItem {
+    fn from(c: SingleChart) -> Self {
+        Self::Chart(c)
+    }
+}
+
+impl From<Chart3D> for GridItem {
+    fn from(c: Chart3D) -> Self {
+        Self::Chart3D(c)
+    }
+}
+
+impl From<RawImage> for GridItem {
+    fn from(img: RawImage) -> Self {
+        Self::Image(img)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_rgb_len_prevents_u32_and_usize_overflow() {
+        assert_eq!(expected_rgb_len(40_000, 40_000), Some(4_800_000_000));
+        assert_eq!(expected_rgb_len(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn raw_image_try_new_validates_dimensions_and_length() {
+        assert_eq!(
+            RawImage::try_new("empty", 0, 10, vec![]),
+            Err(CartesiusError::InvalidImageDimensions {
+                width: 0,
+                height: 10
+            })
+        );
+        assert_eq!(
+            RawImage::try_new("short", 2, 2, vec![0; 10]),
+            Err(CartesiusError::InvalidImageBuffer {
+                width: 2,
+                height: 2,
+                expected: 12,
+                actual: 10
+            })
+        );
+
+        let mut img = RawImage::try_new("ok", 2, 2, vec![255; 12]).expect("valid image");
+        assert_eq!(img.width(), 2);
+        assert_eq!(img.height(), 2);
+        assert_eq!(img.pixels().len(), 12);
+        assert!(img.set_pixels(vec![0; 11]).is_err());
+        assert!(img.set_pixels(vec![1; 12]).is_ok());
+    }
+
+    #[test]
+    fn series_sliding_window_trims_excess_on_push_and_replace() {
+        let mut s = Series::new(
+            "s",
+            SeriesStyle::Line {
+                width: 2,
+                color: None,
+            },
+        )
+        .with_points((0..10).map(|i| (i as f32, i as f32)))
+        .with_window(3);
+
+        assert_eq!(s.points().len(), 3);
+        assert_eq!(s.points()[0].x, 7.0);
+        assert_eq!(s.points()[2].x, 9.0);
+
+        s.push_point((10.0, 10.0));
+        assert_eq!(s.points().len(), 3);
+        assert_eq!(s.points()[0].x, 8.0);
+
+        s.set_points((0..20).map(|i| (i as f32, i as f32)));
+        assert_eq!(s.points().len(), 3);
+        assert_eq!(s.points()[0].x, 17.0);
+    }
+
+    #[test]
+    fn series3d_supports_windowing_and_color() {
+        let mut s = Series3D::new(
+            "helix",
+            SeriesStyle::Scatter {
+                radius: 4,
+                filled: true,
+                color: None,
+            },
+        )
+        .with_color(10, 20, 30)
+        .with_window(2);
+
+        assert_eq!(s.style.color(), Some([10, 20, 30]));
+        s.set_points((0..5).map(|i| (i as f32, 0.0, 0.0)));
+        assert_eq!(s.points().len(), 2);
+        assert_eq!(s.points()[0].x, 3.0);
+    }
+
+    #[test]
+    fn chart3d_default_has_non_zero_scale() {
+        let c = Chart3D::default();
+        assert!((c.pitch - 0.5).abs() < f64::EPSILON);
+        assert!((c.yaw - 0.5).abs() < f64::EPSILON);
+        assert!((c.scale - 0.7).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn single_chart_validates_manual_ranges() {
+        assert!(SingleChart::new("bad").try_with_x_range(5.0, 5.0).is_err());
+        assert!(SingleChart::new("bad").try_with_x_range(10.0, 1.0).is_err());
+        assert!(
+            SingleChart::new("bad_log")
+                .log_scale(true, false)
+                .try_with_x_range(0.0, 10.0)
+                .is_err()
+        );
+        assert!(
+            SingleChart::new("good_log")
+                .log_scale(true, false)
+                .try_with_x_range(0.1, 10.0)
+                .is_ok()
+        );
+    }
+}

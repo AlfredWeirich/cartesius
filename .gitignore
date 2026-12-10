@@ -1,8 +1,3 @@
 /target
-Cargo.lock
-lib.rs.old1
-lib.rs.old2
-lib.rs.old3
-lib.rs.old4
-lib.rs.old5
 .DS_Store
+.tokensave/

@@ -1,42 +1,26 @@
 [package]
 name = "cartesius"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
+rust-version = "1.85"
 
 description = "A plotting library for Rust, providing a simple grid layout for various 2D and interactive 3D charts."
 readme = "README.md"
+repository = "https://github.com/AlfredWeirich/tiny_plot_lib"
 keywords = ["plot", "chart", "2d", "3d", "grid"]
-categories = ["graphics"]
+categories = ["graphics", "visualization"]
 license = "MIT OR Apache-2.0"
-
-
+exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]
 
 [dependencies]
-iced = {version="0.13.1", features=["canvas", "tokio", "debug", "advanced","image"]}
+iced = { version = "0.13.1", features = ["canvas"] }
 image = "0.25"
 plotters = "0.3.7"
 plotters-iced = "0.11.0"
+thiserror = "2.0"
+tracing = "0.1"
+
+[dev-dependencies]
+iced = { version = "0.13.1", features = ["canvas", "tokio"] }
 rand = "0.10"
-spline-approx = "0.2"
-
-[[bin]]
-name="main"
-path="src/main.rs"
-
-
-[[bin]]
-name="simplest"
-path="src/simplest.rs"
-
-
-[[bin]]
-name="scatter"
-path="src/scatter.rs"
-
-[[bin]]
-name="scatter3d"
-path="src/scatter_3d.rs"
-
-[[bin]]
-name="rotate"
-path="src/scatter3d_rotate.rs"
+spline-approx = "0.3"

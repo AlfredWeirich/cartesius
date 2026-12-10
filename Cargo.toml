@@ -1,6 +1,6 @@
 [package]
 name = "cartesius"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 description = "A plotting library for Rust, providing a simple grid layout for various 2D and interactive 3D charts."
@@ -13,10 +13,10 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 iced = {version="0.13.1", features=["canvas", "tokio", "debug", "advanced","image"]}
-image = "0.25.9"
+image = "0.25"
 plotters = "0.3.7"
 plotters-iced = "0.11.0"
-rand = "0.9.2"
+rand = "0.10"
 spline-approx = "0.2"
 
 [[bin]]

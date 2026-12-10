@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 use cartesius::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
 
 // Ensure rand is in dependencies
-use rand::Rng;
+use rand::RngExt;
 
 fn main() -> iced::Result {
     // Build initial grid

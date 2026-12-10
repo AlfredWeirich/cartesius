@@ -3,11 +3,11 @@ name = "cartesius"
 version = "0.2.0"
 edition = "2024"
 
-description = "A tiny plotting library for Rust, providing a simple grid layout for various 2D and 3D charts."
+description = "A plotting library for Rust, providing a simple grid layout for various 2D and interactive 3D charts."
 readme = "README.md"
 keywords = ["plot", "chart", "2d", "3d", "grid"]
 categories = ["graphics"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 
 

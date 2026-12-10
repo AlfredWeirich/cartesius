@@ -3,10 +3,30 @@
 use plotters::coord::Shift;
 use plotters::prelude::*;
 
-use crate::layout::bounds_for_chart_3d;
+use crate::layout::{bounds_for_chart_3d, split_and_clip_polyline_3d, transform_bounds_3d};
 use crate::model::{Chart3D, SeriesStyle};
 use crate::theme::ChartTheme;
 
+/// Maximum safe `plotters` projection scale so a rotated 3D cube never hits `Rect::truncate`
+/// (`0.5 / (0.5 * sqrt(3) * 0.8) ≈ 0.7217`).
+pub(crate) const MAX_SAFE_PROJECTION_SCALE: f64 = 0.72;
+
+/// Effective 3D camera parameters used to render a 3D chart tile.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Camera3DView {
+    /// Camera elevation angle in radians.
+    pub pitch: f64,
+    /// Camera azimuth angle in radians.
+    pub yaw: f64,
+    /// Base projection scale factor configured on [`Chart3D`].
+    pub base_scale: f64,
+    /// World-space zoom multiplier applied to the visible 3D bounding box.
+    pub zoom: f64,
+    /// Normalized `(x, y, z)` pan offset in fractions of the base axis spans.
+    pub pan: (f64, f64, f64),
+}
+
+/// Pre-styled 3D scatter marker ready for back-to-front painter's sorting.
 struct DepthSortedMarker {
     pos: (f32, f32, f32),
     radius: i32,
@@ -19,10 +39,14 @@ pub(crate) fn sort_back_to_front<T>(items: &mut [(i32, T)]) {
     items.sort_by_key(|a| std::cmp::Reverse(a.0));
 }
 
-/// Renders a single 3D chart into `area` with effective `(pitch, yaw, scale)` and `theme`.
+/// Renders a single 3D chart into `area` using `camera` and `theme`.
+///
+/// Zooming and panning transform the visible 3D data volume in world space while keeping the
+/// projection scale inside the viewport-safe range, and clip scatter/line geometry cleanly
+/// against the visible 3D box so points and lines never stick to viewport edges.
 pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     chart: &Chart3D,
-    camera: (f64, f64, f64),
+    camera: Camera3DView,
     area: &DrawingArea<DB, Shift>,
     theme: &ChartTheme,
 ) {
@@ -38,7 +62,8 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         cb.caption(&chart.title, ("sans-serif", 18).into_font().color(&fg));
     }
 
-    let ((x_min, x_max), (y_min, y_max), (z_min, z_max)) = bounds_for_chart_3d(chart);
+    let bounds = transform_bounds_3d(bounds_for_chart_3d(chart), camera.zoom, camera.pan);
+    let ((x_min, x_max), (y_min, y_max), (z_min, z_max)) = bounds;
 
     let mut chart_ctx = match cb
         .margin(30)
@@ -51,11 +76,11 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         }
     };
 
-    let (pitch, yaw, scale) = camera;
+    let safe_scale = camera.base_scale.clamp(0.1, MAX_SAFE_PROJECTION_SCALE);
     chart_ctx.with_projection(|mut pb| {
-        pb.pitch = pitch;
-        pb.yaw = yaw;
-        pb.scale = scale;
+        pb.pitch = camera.pitch;
+        pb.yaw = camera.yaw;
+        pb.scale = safe_scale;
         pb.into_matrix()
     });
 
@@ -121,7 +146,16 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
             } => {
                 let coord = chart_ctx.as_coord_spec();
                 for p in series.points() {
-                    if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                    if !p.x.is_finite()
+                        || !p.y.is_finite()
+                        || !p.z.is_finite()
+                        || p.x < x_min
+                        || p.x > x_max
+                        || p.y < y_min
+                        || p.y > y_max
+                        || p.z < z_min
+                        || p.z > z_max
+                    {
                         continue;
                     }
                     let depth = coord.projected_depth(&p.x, &p.y, &p.z);
@@ -163,21 +197,7 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
             }
             SeriesStyle::Line { width, .. } => {
                 let style = ShapeStyle::from(&default_color).stroke_width(width);
-                let mut segments: Vec<Vec<(f32, f32, f32)>> = Vec::new();
-                let mut current: Vec<(f32, f32, f32)> = Vec::new();
-
-                for p in series.points() {
-                    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
-                        current.push((p.x, p.y, p.z));
-                    } else if current.len() >= 2 {
-                        segments.push(std::mem::take(&mut current));
-                    } else {
-                        current.clear();
-                    }
-                }
-                if current.len() >= 2 {
-                    segments.push(current);
-                }
+                let segments = split_and_clip_polyline_3d(series.points(), bounds);
 
                 if segments.is_empty() {
                     if !series.label.is_empty()

@@ -2,10 +2,16 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Chart3D, PointData, SingleChart};
+use crate::model::{Chart3D, Point3D, PointData, SingleChart};
 
 /// A `(min, max)` coordinate interval for a single axis.
 pub(crate) type AxisBounds = (f32, f32);
+
+/// `(x_bounds, y_bounds, z_bounds)` for a 3D chart.
+pub(crate) type Bounds3D = (AxisBounds, AxisBounds, AxisBounds);
+
+/// A 3D coordinate triple `(x, y, z)`.
+pub(crate) type Vec3 = (f32, f32, f32);
 
 /// Computes a near-square `(rows, cols)` grid layout for `n` items.
 #[must_use]
@@ -123,6 +129,8 @@ pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> ((f32, f32), (f32, f32))
     (x_range, y_range)
 }
 
+/// Validates that `[min, max]` is finite, ordered (`min < max`), and strictly positive when
+/// `is_log` is enabled; logs a warning and returns `fallback` otherwise.
 fn sanitize_axis_range(
     min: f32,
     max: f32,
@@ -328,6 +336,169 @@ pub(crate) fn split_and_clip_polyline(
     polylines
 }
 
+/// Applies a normalized `(pan_x, pan_y, pan_z)` shift (in fractions of base axis spans) and
+/// scales 3D data bounds around the shifted center by `1 / zoom`, keeping the 3D coordinate
+/// cube fully inside the plotters viewport.
+#[must_use]
+pub(crate) fn transform_bounds_3d(
+    bounds: Bounds3D,
+    zoom: f64,
+    pan: (f64, f64, f64),
+) -> Bounds3D {
+    let eff_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let (px, py, pz) = (
+        if pan.0.is_finite() { pan.0 } else { 0.0 },
+        if pan.1.is_finite() { pan.1 } else { 0.0 },
+        if pan.2.is_finite() { pan.2 } else { 0.0 },
+    );
+
+    if (eff_zoom - 1.0).abs() < 1e-6 && px.abs() < 1e-9 && py.abs() < 1e-9 && pz.abs() < 1e-9 {
+        return bounds;
+    }
+
+    let shift_and_scale = |(min, max): AxisBounds, pan_axis: f64| {
+        let span = f64::from(max) - f64::from(min);
+        let center = 0.5 * (f64::from(min) + f64::from(max)) + pan_axis * span;
+        let half = 0.5 * span / eff_zoom;
+        let lo = (center - half) as f32;
+        let hi = (center + half) as f32;
+        if lo.is_finite() && hi.is_finite() && lo < hi {
+            (lo, hi)
+        } else {
+            (min, max)
+        }
+    };
+
+    (
+        shift_and_scale(bounds.0, px),
+        shift_and_scale(bounds.1, py),
+        shift_and_scale(bounds.2, pz),
+    )
+}
+
+/// Scales 3D data bounds around their center by `1 / zoom`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn zoom_bounds_3d(bounds: Bounds3D, zoom: f64) -> Bounds3D {
+    transform_bounds_3d(bounds, zoom, (0.0, 0.0, 0.0))
+}
+
+/// Clips a 3D line segment `(p0, p1)` against the axis-aligned box `bounds` using
+/// the 3D Liang-Barsky algorithm.
+#[must_use]
+pub(crate) fn clip_segment_to_box_3d(
+    p0: Vec3,
+    p1: Vec3,
+    bounds: Bounds3D,
+) -> Option<(Vec3, Vec3)> {
+    let ((xmin, xmax), (ymin, ymax), (zmin, zmax)) = bounds;
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let dz = p1.2 - p0.2;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    for (p, q) in [
+        (-dx, p0.0 - xmin),
+        (dx, xmax - p0.0),
+        (-dy, p0.1 - ymin),
+        (dy, ymax - p0.1),
+        (-dz, p0.2 - zmin),
+        (dz, zmax - p0.2),
+    ] {
+        if p.abs() < f32::EPSILON {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+
+    Some((
+        (p0.0 + t0 * dx, p0.1 + t0 * dy, p0.2 + t0 * dz),
+        (p0.0 + t1 * dx, p0.1 + t1 * dy, p0.2 + t1 * dz),
+    ))
+}
+
+/// Splits a 3D point sequence at non-finite points and 3D box exits, returning cleanly
+/// clipped continuous 3D polylines that never stick to viewport edges.
+#[must_use]
+pub(crate) fn split_and_clip_polyline_3d(
+    points: &VecDeque<Point3D>,
+    bounds: Bounds3D,
+) -> Vec<Vec<(f32, f32, f32)>> {
+    let mut polylines: Vec<Vec<(f32, f32, f32)>> = Vec::new();
+    let mut current: Vec<(f32, f32, f32)> = Vec::new();
+    let mut prev: Option<(f32, f32, f32)> = None;
+
+    for point in points {
+        if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite() {
+            if current.len() >= 2 {
+                polylines.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            prev = None;
+            continue;
+        }
+
+        let p1 = (point.x, point.y, point.z);
+        if let Some(p0) = prev {
+            if let Some((c0, c1)) = clip_segment_to_box_3d(p0, p1, bounds) {
+                let continues_prev = current.last().is_some_and(|&last| {
+                    (last.0 - c0.0).abs() <= f32::EPSILON
+                        && (last.1 - c0.1).abs() <= f32::EPSILON
+                        && (last.2 - c0.2).abs() <= f32::EPSILON
+                });
+
+                if !continues_prev {
+                    if current.len() >= 2 {
+                        polylines.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                    current.push(c0);
+                }
+                current.push(c1);
+
+                let exited = (c1.0 - p1.0).abs() > f32::EPSILON
+                    || (c1.1 - p1.1).abs() > f32::EPSILON
+                    || (c1.2 - p1.2).abs() > f32::EPSILON;
+                if exited && current.len() >= 2 {
+                    polylines.push(std::mem::take(&mut current));
+                }
+            } else if current.len() >= 2 {
+                polylines.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        prev = Some(p1);
+    }
+
+    if current.len() >= 2 {
+        polylines.push(current);
+    }
+
+    polylines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +681,40 @@ mod tests {
         assert!((xmin - 1.5).abs() < 1e-5 && (xmax - 2.5).abs() < 1e-5);
         assert!((ymin - 1.5).abs() < 1e-5 && (ymax - 2.5).abs() < 1e-5);
         assert!((zmin - 1.5).abs() < 1e-5 && (zmax - 2.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn zoom_bounds_3d_scales_around_center() {
+        let base = ((0.0, 10.0), (-4.0, 4.0), (2.0, 6.0));
+        let zoomed_in = zoom_bounds_3d(base, 2.0);
+        assert!((zoomed_in.0.0 - 2.5).abs() < 1e-5 && (zoomed_in.0.1 - 7.5).abs() < 1e-5);
+        assert!((zoomed_in.1.0 - (-2.0)).abs() < 1e-5 && (zoomed_in.1.1 - 2.0).abs() < 1e-5);
+        assert!((zoomed_in.2.0 - 3.0).abs() < 1e-5 && (zoomed_in.2.1 - 5.0).abs() < 1e-5);
+
+        let zoomed_out = zoom_bounds_3d(base, 0.5);
+        assert!((zoomed_out.0.0 - (-5.0)).abs() < 1e-5 && (zoomed_out.0.1 - 15.0).abs() < 1e-5);
+
+        let panned = transform_bounds_3d(base, 2.0, (0.5, -0.25, 0.0));
+        // Base X is [0, 10] (center 5, span 10): pan +0.5 -> center 10, zoom 2 -> [7.5, 12.5]
+        assert!((panned.0.0 - 7.5).abs() < 1e-5 && (panned.0.1 - 12.5).abs() < 1e-5);
+        // Base Y is [-4, 4] (center 0, span 8): pan -0.25 -> center -2, zoom 2 -> [-4.0, 0.0]
+        assert!((panned.1.0 - (-4.0)).abs() < 1e-5 && (panned.1.1 - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_and_clip_polyline_3d_clips_to_box_faces_and_breaks_at_nan() {
+        let bounds = ((0.0, 10.0), (0.0, 10.0), (0.0, 10.0));
+        let pts = VecDeque::from([
+            Point3D::new(-5.0, 5.0, 5.0),
+            Point3D::new(15.0, 5.0, 5.0),
+            Point3D::new(f32::NAN, 5.0, 5.0),
+            Point3D::new(2.0, 2.0, 2.0),
+            Point3D::new(8.0, 8.0, 8.0),
+        ]);
+        let segs = split_and_clip_polyline_3d(&pts, bounds);
+        assert_eq!(segs.len(), 2);
+        assert!((segs[0][0].0 - 0.0).abs() < 1e-4);
+        assert!((segs[0][1].0 - 10.0).abs() < 1e-4);
+        assert_eq!(segs[1], vec![(2.0, 2.0, 2.0), (8.0, 8.0, 8.0)]);
     }
 }

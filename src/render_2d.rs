@@ -7,6 +7,9 @@ use crate::layout::{default_log_keys_f32, resolve_2d_bounds, split_and_clip_poly
 use crate::model::{Series, SeriesStyle, SingleChart};
 use crate::theme::ChartTheme;
 
+/// Dispatches `ChartBuilder::build_cartesian_2d` across all four linear/logarithmic axis
+/// combinations without duplicating rendering code, logging a warning instead of panicking
+/// if context construction fails.
 macro_rules! with_chart_ctx {
     ($builder:expr, $xr:expr, $yr:expr, $logx:expr, $logy:expr, $xkeys:expr, $ykeys:expr, |$ctx:ident| $body:block) => {{
         match ($logx, $logy) {
@@ -149,6 +152,8 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     );
 }
 
+/// Resolves the RGB color for series `idx`, falling back to `Palette99` when no explicit
+/// color override is configured on `style`.
 fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
     if let Some([r, g, b]) = style.color() {
         RGBColor(r, g, b)
@@ -158,6 +163,9 @@ fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
     }
 }
 
+/// Draws a single 2D [`Series`] (line or scatter) into `chart`, clipping polylines against
+/// `bounds`, filtering non-finite and invalid logarithmic values, and attaching a legend entry
+/// whenever `series.label` is non-empty.
 fn draw_series_impl<DB, CTX>(
     chart: &mut ChartContext<DB, CTX>,
     series: &Series,

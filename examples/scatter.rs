@@ -1,3 +1,13 @@
+//! Live 2D bubble scatter, random walk, and image dashboard example.
+//!
+//! Updates three tiles every 100 ms (random walk line, grayscale noise image, and per-point
+//! colored/sized bubble scatter) while keeping two static tiles cached.
+//!
+//! Run with:
+//! ```bash
+//! cargo run --example scatter
+//! ```
+
 use std::f32::consts::TAU;
 
 use cartesius::{
@@ -8,6 +18,7 @@ use iced::widget::container;
 use iced::{Element, Length};
 use rand::RngExt;
 
+/// Launches the live scatter-and-images demo window.
 fn main() -> iced::Result {
     let items = vec![
         GridItem::Chart(make_random_walk("Dynamic Walk", 0.0)),
@@ -31,15 +42,18 @@ fn main() -> iced::Result {
     .run_with(|| (app, iced::Task::none()))
 }
 
+/// Application state owning the [`MultiChart`] grid.
 struct ScatterApp {
     multi_chart: MultiChart,
 }
 
 impl ScatterApp {
+    /// Creates a new application state wrapping the provided [`MultiChart`].
     fn new(multi_chart: MultiChart) -> Self {
         Self { multi_chart }
     }
 
+    /// Processes timer ticks by updating the random walk, noise image, and bubble scatter tiles.
     fn update(&mut self, message: ScatterMessage) {
         match message {
             ScatterMessage::Tick => {
@@ -64,6 +78,7 @@ impl ScatterApp {
         }
     }
 
+    /// Renders the [`MultiChart`] grid filling the application window.
     fn view(&self) -> Element<'_, ScatterMessage> {
         container(self.multi_chart.to_element())
             .padding(10)
@@ -73,11 +88,14 @@ impl ScatterApp {
     }
 }
 
+/// Messages processed by [`ScatterApp`].
 #[derive(Debug, Clone, Copy)]
 enum ScatterMessage {
+    /// Periodic 100 ms update tick.
     Tick,
 }
 
+/// Builds a scatter chart initialized with 40 random colored/sized bubbles.
 fn make_bubble_chart(title: &str) -> SingleChart {
     let series = Series::new(
         "Bubbles",
@@ -92,6 +110,7 @@ fn make_bubble_chart(title: &str) -> SingleChart {
     SingleChart::new(title).series(vec![series])
 }
 
+/// Generates `n` random 2D points with individual RGB colors and pixel radii.
 fn generate_random_bubble_points(n: usize) -> Vec<PointData> {
     let mut rng = rand::rng();
     (0..n)
@@ -108,6 +127,7 @@ fn generate_random_bubble_points(n: usize) -> Vec<PointData> {
         .collect()
 }
 
+/// Generates a grayscale RGB8 random noise pixel buffer of size `w × h`.
 fn make_noise_pixels(w: u32, h: u32) -> Vec<u8> {
     let mut rng = rand::rng();
     let len = expected_rgb_len(w, h).unwrap_or(0);
@@ -119,11 +139,13 @@ fn make_noise_pixels(w: u32, h: u32) -> Vec<u8> {
     pixels
 }
 
+/// Constructs a titled [`RawImage`] initialized with random grayscale noise.
 fn make_noise_image(w: u32, h: u32) -> RawImage {
     let pixels = make_noise_pixels(w, h);
     RawImage::try_new("Dynamic Noise", w, h, pixels).expect("valid noise image buffer")
 }
 
+/// Constructs a static red-to-blue RGB8 gradient [`RawImage`] of size `w × h`.
 fn make_gradient_image(w: u32, h: u32) -> RawImage {
     let len = expected_rgb_len(w, h).unwrap_or(0);
     let mut pixels = Vec::with_capacity(len);
@@ -137,6 +159,7 @@ fn make_gradient_image(w: u32, h: u32) -> RawImage {
     RawImage::try_new("Static Gradient", w, h, pixels).expect("valid gradient image buffer")
 }
 
+/// Creates a 200-point sliding-window random-walk line chart starting at `start_y`.
 fn make_random_walk(title: &str, start_y: f32) -> SingleChart {
     let mut rng = rand::rng();
     let mut y = start_y;
@@ -158,6 +181,7 @@ fn make_random_walk(title: &str, start_y: f32) -> SingleChart {
     SingleChart::new(title).series(vec![series])
 }
 
+/// Creates a static 2D chart displaying `sin(x)` and `cos(x)` over `freq` full periods.
 fn sample_trig_chart(title: &str, freq: f32) -> SingleChart {
     let mk = |label: &str, f: fn(f32) -> f32| -> Series {
         let points = (0..=400).map(|i| {

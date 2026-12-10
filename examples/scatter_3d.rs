@@ -1,9 +1,22 @@
+//! Mixed 2D, 3D, and GPU image grid example launched via [`cartesius::run_static`].
+//!
+//! Combines a 2D sine wave, an interactive depth-sorted 3D helix scatter plot (rotate with
+//! left-drag, pan with right/middle/`Shift`+left-drag, zoom with scroll wheel, reset with
+//! double-click), and a raw RGB8 gradient image in one grid.
+//!
+//! Run with:
+//! ```bash
+//! cargo run --example scatter_3d
+//! ```
+
 use cartesius::{
     Chart3D, GridItem, MultiChart, Point3D, PointData, RawImage, Series, Series3D, SeriesStyle,
     SingleChart, expected_rgb_len, run_static,
 };
 
+/// Builds a 2D chart, a 3D scatter helix, and an RGB8 gradient image and runs the static viewer.
 fn main() -> iced::Result {
+    // 1. 2D line chart (sine wave)
     let mut sine_series = Series::new(
         "Sine Wave",
         SeriesStyle::Line {
@@ -21,6 +34,7 @@ fn main() -> iced::Result {
         .x_label("Time (s)")
         .y_label("Amplitude");
 
+    // 2. Interactive 3D scatter plot (rising helix with height-mapped red channel)
     let mut spiral_series = Series3D::new(
         "3D Helix",
         SeriesStyle::Scatter {
@@ -44,6 +58,7 @@ fn main() -> iced::Result {
         .view_orientation(0.6, 0.7)
         .labels("X", "Y", "Height");
 
+    // 3. Raw RGB8 gradient image (rendered on the GPU via iced::widget::image)
     let width = 100;
     let height = 100;
     let mut pixels = Vec::with_capacity(expected_rgb_len(width, height).unwrap_or(0));
@@ -57,6 +72,7 @@ fn main() -> iced::Result {
     let raw_image =
         RawImage::try_new("Gradient Test", width, height, pixels).expect("valid gradient buffer");
 
+    // 4. Combine all three items into a MultiChart and open the window
     let multi_chart = MultiChart::new(vec![
         GridItem::from(chart_2d),
         GridItem::from(chart_3d),

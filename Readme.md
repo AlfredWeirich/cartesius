@@ -26,7 +26,7 @@ Add `cartesius` to your `Cargo.toml` (targets **Rust 1.85 / Edition 2024**):
 
 ```toml
 [dependencies]
-cartesius = "0.2.3"
+cartesius = "0.2.4"
 iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
 ```
 
@@ -119,10 +119,12 @@ fn view_grid<'a, Message: 'a>(grid: &'a MultiChart) -> Element<'a, Message> {
 Every `Chart3D` tile is **interactive out of the box** — including inside `run_static` — with no boilerplate event subscriptions required:
 
 - **Mouse rotation (left-click + drag):** Drag inside any 3D chart tile to rotate that tile independently (`yaw` wraps smoothly across `[0, 2π)` and `pitch` is clamped to prevent flipping upside down). The cursor automatically switches between `Grab` and `Grabbing`.
-- **Scroll-wheel zoom:** Scroll over a 3D chart tile to zoom in or out (`scale` is clamped to `0.2..=3.0`).
-- **Per-tile isolation:** Rotating or zooming one 3D chart invalidates only that tile's cache; sibling 2D charts, 3D charts, and images stay cached.
+- **Pan / move in 3D space (right-click, middle-click, or `Shift` + left-click + drag):** Drag to shift the visible 3D coordinate window in the current camera's screen plane (`Move` cursor), so data moves directly with the cursor even when deeply zoomed in.
+- **Scroll-wheel zoom:** Scroll over a 3D chart tile to zoom in or out (`0.25×..=20.0×`) in 3D world space — the coordinate cube stays cleanly framed while out-of-bounds scatter points and 3D lines are clipped against the 3D volume.
+- **Double-click reset:** Double-click (left button) any 3D chart tile to reset its rotation, zoom, and pan offset back to the initial view.
+- **Per-tile isolation:** Rotating, panning, or zooming one 3D chart invalidates only that tile's cache; sibling 2D charts, 3D charts, and images stay cached.
 - **Depth-sorted markers:** 3D scatter points are sorted back-to-front along the camera view direction so nearer points always render in front of farther ones.
-- **Programmatic camera control:** Combine mouse interaction with `MultiChart::rotate_3d(idx, delta_yaw, delta_pitch)`, `MultiChart::rotate_all_3d(...)`, `MultiChart::effective_3d_camera(idx)`, and `MultiChart::reset_3d_view(idx)`.
+- **Programmatic camera control:** Combine mouse interaction with `MultiChart::rotate_3d(idx, delta_yaw, delta_pitch)`, `MultiChart::rotate_all_3d(...)`, `MultiChart::pan_3d(idx, dx, dy, dz)`, `MultiChart::effective_3d_camera(idx)`, `MultiChart::effective_3d_pan(idx)`, and `MultiChart::reset_3d_view(idx)`.
 
 ```rust
 use cartesius::{Chart3D, GridItem, MultiChart, Point3D, Series3D, SeriesStyle, run_static};

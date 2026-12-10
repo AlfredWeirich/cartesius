@@ -38,6 +38,17 @@ pub struct RawImage {
 impl RawImage {
     /// Creates a new validated RGB8 image buffer.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::RawImage;
+    ///
+    /// let pixels = vec![128u8; 4 * 4 * 3];
+    /// let img = RawImage::try_new("Gray 4x4", 4, 4, pixels).expect("valid RGB8 buffer");
+    /// assert_eq!(img.width(), 4);
+    /// assert_eq!(img.height(), 4);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`CartesiusError::InvalidImageDimensions`] if `width == 0`, `height == 0`,
@@ -329,6 +340,7 @@ impl Series {
         self.trim_window();
     }
 
+    /// Drops oldest points from the front whenever `self.points.len()` exceeds `self.window_len`.
     fn trim_window(&mut self) {
         if let Some(limit) = self.window_len {
             let limit = limit.get();
@@ -420,6 +432,7 @@ impl Series3D {
         self.trim_window();
     }
 
+    /// Drops oldest points from the front whenever `self.points.len()` exceeds `self.window_len`.
     fn trim_window(&mut self) {
         if let Some(limit) = self.window_len {
             let limit = limit.get();
@@ -608,6 +621,7 @@ impl SingleChart {
     }
 }
 
+/// Validates a manual `[min, max]` axis range for finiteness, ordering, and positivity on log axes.
 fn validate_axis_range(min: f32, max: f32, is_log: bool) -> Result<(), CartesiusError> {
     if !min.is_finite() || !max.is_finite() || min >= max {
         return Err(if is_log {

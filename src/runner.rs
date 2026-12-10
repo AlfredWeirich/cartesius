@@ -5,7 +5,22 @@ use iced::{Element, Length};
 
 use crate::multi_chart::MultiChart;
 
-/// Opens a standalone `iced` window displaying a static [`MultiChart`].
+/// Opens a standalone `iced` window displaying a [`MultiChart`].
+///
+/// Although no application messages are emitted, any [`crate::Chart3D`] tiles inside `m_chart`
+/// remain fully interactive (left-drag to rotate, right/middle/`Shift`+left-drag to pan,
+/// scroll wheel to zoom, double-click to reset).
+///
+/// # Examples
+///
+/// ```no_run
+/// use cartesius::{GridItem, MultiChart, SingleChart, run_static};
+///
+/// fn main() -> iced::Result {
+///     let grid = MultiChart::new(vec![GridItem::from(SingleChart::new("Empty Chart"))]);
+///     run_static("Cartesius Window", grid)
+/// }
+/// ```
 ///
 /// # Errors
 ///

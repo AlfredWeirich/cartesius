@@ -4,14 +4,17 @@
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use iced::event::Status;
+use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
 use iced::widget::canvas::{Cache, Event};
 use iced::widget::{Column, Row, Space, container, image as iced_image, text};
 use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
 use plotters::coord::Shift;
+use plotters::coord::ranged3d::ProjectionMatrixBuilder;
 use plotters::prelude::*;
 use plotters_iced::{Chart, ChartWidget, DrawingArea};
 
@@ -19,14 +22,17 @@ use crate::error::CartesiusError;
 use crate::layout::calculate_grid;
 use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
 use crate::render_2d::draw_single_chart;
-use crate::render_3d::draw_single_chart_3d;
+use crate::render_3d::{Camera3DView, MAX_SAFE_PROJECTION_SCALE, draw_single_chart_3d};
 use crate::theme::ChartTheme;
 
 const MIN_TILE_PX: u32 = 60;
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.05;
-const MIN_3D_SCALE: f64 = 0.2;
-const MAX_3D_SCALE: f64 = 3.0;
+const MIN_3D_ZOOM: f64 = 0.25;
+const MAX_3D_ZOOM: f64 = 20.0;
+const MAX_3D_PAN: f64 = 10.0;
 const DRAG_SENSITIVITY: f64 = 0.01;
+const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(350);
+const DOUBLE_CLICK_MAX_DIST_SQ: f32 = 36.0;
 
 /// Converts a validated RGB8 slice into a tightly packed RGBA8 [`Bytes`] buffer (alpha = 255)
 /// suitable for zero-copy GPU texture handles in `iced`.
@@ -42,16 +48,19 @@ pub(crate) fn rgb8_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
     out.freeze()
 }
 
+/// Builds an `iced` RGBA8 GPU texture handle from a [`RawImage`].
 fn build_image_handle(img: &RawImage) -> iced_image::Handle {
     let rgba = rgb8_to_rgba8_bytes(img.pixels());
     iced_image::Handle::from_rgba(img.width(), img.height(), rgba)
 }
 
+/// Per-tile interactive camera delta accumulated from mouse drag, scroll zoom, and panning.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Interactive3DDelta {
     delta_pitch: f64,
     delta_yaw: f64,
     scale_factor: f64,
+    pan: (f64, f64, f64),
 }
 
 impl Default for Interactive3DDelta {
@@ -60,10 +69,13 @@ impl Default for Interactive3DDelta {
             delta_pitch: 0.0,
             delta_yaw: 0.0,
             scale_factor: 1.0,
+            pan: (0.0, 0.0, 0.0),
         }
     }
 }
 
+/// Internal per-tile state owning its [`GridItem`], isolated canvas [`Cache`],
+/// optional GPU image handle, and local 3D interaction delta.
 struct GridTile {
     item: GridItem,
     cache: Cache,
@@ -113,14 +125,34 @@ impl GridTile {
     }
 
     fn effective_3d_camera(&self) -> Option<(f64, f64, f64)> {
+        let cam = self.effective_3d_render_camera()?;
+        Some((cam.pitch, cam.yaw, cam.base_scale * cam.zoom))
+    }
+
+    fn effective_3d_pan(&self) -> Option<(f64, f64, f64)> {
+        self.effective_3d_render_camera().map(|cam| cam.pan)
+    }
+
+    fn effective_3d_render_camera(&self) -> Option<Camera3DView> {
         let GridItem::Chart3D(chart) = &self.item else {
             return None;
         };
         let delta = self.camera_delta.get();
         let pitch = (chart.pitch + delta.delta_pitch).clamp(-MAX_PITCH, MAX_PITCH);
         let yaw = (chart.yaw + delta.delta_yaw).rem_euclid(TAU);
-        let scale = (chart.scale * delta.scale_factor).clamp(MIN_3D_SCALE, MAX_3D_SCALE);
-        Some((pitch, yaw, scale))
+        let zoom = delta.scale_factor.clamp(MIN_3D_ZOOM, MAX_3D_ZOOM);
+        let pan = (
+            delta.pan.0.clamp(-MAX_3D_PAN, MAX_3D_PAN),
+            delta.pan.1.clamp(-MAX_3D_PAN, MAX_3D_PAN),
+            delta.pan.2.clamp(-MAX_3D_PAN, MAX_3D_PAN),
+        );
+        Some(Camera3DView {
+            pitch,
+            yaw,
+            base_scale: chart.scale,
+            zoom,
+            pan,
+        })
     }
 
     fn apply_local_3d_rotation(&self, delta_yaw: f64, delta_pitch: f64) {
@@ -142,17 +174,62 @@ impl GridTile {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let GridItem::Chart3D(chart) = &self.item else {
+        if !matches!(self.item, GridItem::Chart3D(_)) {
+            return;
+        }
+        let mut delta = self.camera_delta.get();
+        delta.scale_factor = (delta.scale_factor * factor).clamp(MIN_3D_ZOOM, MAX_3D_ZOOM);
+        self.camera_delta.set(delta);
+        self.invalidate();
+    }
+
+    /// Pans the visible 3D volume along the current camera's screen plane so data follows the cursor.
+    fn apply_local_3d_screen_pan(&self, dx_px: f64, dy_px: f64, bounds: Rectangle) {
+        if !dx_px.is_finite() || !dy_px.is_finite() {
+            return;
+        }
+        let Some(cam) = self.effective_3d_render_camera() else {
             return;
         };
-        let mut delta = self.camera_delta.get();
-        let next_scale =
-            (chart.scale * delta.scale_factor * factor).clamp(MIN_3D_SCALE, MAX_3D_SCALE);
-        if chart.scale > 0.0 {
-            delta.scale_factor = next_scale / chart.scale;
-            self.camera_delta.set(delta);
-            self.invalidate();
+
+        let safe_scale = cam.base_scale.clamp(0.1, MAX_SAFE_PROJECTION_SCALE);
+        let plot_min_px = (f64::from(bounds.width.min(bounds.height)) - 60.0).max(40.0);
+        let cube_px = plot_min_px * 0.8 * safe_scale;
+
+        // Dragging content right/down shifts the visible window left/up in camera space.
+        let step_x = (-dx_px / cube_px) / cam.zoom;
+        let step_y = (-dy_px / cube_px) / cam.zoom;
+
+        let mut pb = ProjectionMatrixBuilder::new();
+        pb.yaw = cam.yaw;
+        pb.pitch = cam.pitch;
+        pb.scale = 1.0;
+        let m = pb.into_matrix();
+        let mat = m.as_ref();
+
+        // Rows 0 and 1 of the orthogonal rotation matrix map screen +X/+Y back to normalized 3D axes.
+        let dpx = step_x * mat[0][0] + step_y * mat[1][0];
+        let dpy = step_x * mat[0][1] + step_y * mat[1][1];
+        let dpz = step_x * mat[0][2] + step_y * mat[1][2];
+
+        self.apply_local_3d_pan(dpx, dpy, dpz);
+    }
+
+    fn apply_local_3d_pan(&self, dx: f64, dy: f64, dz: f64) {
+        if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+            return;
         }
+        if !matches!(self.item, GridItem::Chart3D(_)) {
+            return;
+        }
+        let mut delta = self.camera_delta.get();
+        delta.pan = (
+            (delta.pan.0 + dx).clamp(-MAX_3D_PAN, MAX_3D_PAN),
+            (delta.pan.1 + dy).clamp(-MAX_3D_PAN, MAX_3D_PAN),
+            (delta.pan.2 + dz).clamp(-MAX_3D_PAN, MAX_3D_PAN),
+        );
+        self.camera_delta.set(delta);
+        self.invalidate();
     }
 
     fn reset_3d_interaction(&self) {
@@ -161,6 +238,7 @@ impl GridTile {
     }
 }
 
+/// `plotters-iced` [`Chart`] adapter for rendering a single 2D chart tile with its own cache.
 struct Tile2DView<'a> {
     tile: &'a GridTile,
     theme: ChartTheme,
@@ -200,12 +278,25 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
     }
 }
 
-#[derive(Default)]
-struct Tile3DInteractionState {
-    is_dragging: bool,
-    last_cursor: Option<Point>,
+/// Active mouse drag gesture inside a 3D chart tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    /// Left-click drag rotates camera yaw and pitch.
+    Rotate,
+    /// Right-click, middle-click, or `Shift`+left-click drag pans in camera screen space.
+    Pan,
 }
 
+/// Widget-local mouse and keyboard modifier state tracked by `iced` for a 3D tile.
+#[derive(Default)]
+struct Tile3DInteractionState {
+    drag_mode: Option<DragMode>,
+    last_cursor: Option<Point>,
+    modifiers: keyboard::Modifiers,
+    last_left_click: Option<(Instant, Point)>,
+}
+
+/// `plotters-iced` [`Chart`] adapter for rendering an interactive 3D chart tile with its own cache.
 struct Tile3DView<'a> {
     tile: &'a GridTile,
     theme: ChartTheme,
@@ -240,7 +331,7 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         }
 
         if let (GridItem::Chart3D(chart), Some(camera)) =
-            (&self.tile.item, self.tile.effective_3d_camera())
+            (&self.tile.item, self.tile.effective_3d_render_camera())
         {
             draw_single_chart_3d(chart, camera, &root, &self.theme);
         }
@@ -254,27 +345,75 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         cursor: Cursor,
     ) -> (Status, Option<Message>) {
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if cursor.is_over(bounds) {
-                    state.is_dragging = true;
-                    state.last_cursor = cursor.position();
-                    return (Status::Captured, None);
-                }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = modifiers;
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.is_dragging {
-                    state.is_dragging = false;
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(bounds) =>
+            {
+                let pos = cursor.position();
+                if !state.modifiers.shift()
+                    && let Some(click_pos) = pos
+                {
+                    let now = Instant::now();
+                    let is_double_click = state.last_left_click.is_some_and(|(prev_t, prev_p)| {
+                        let dx = click_pos.x - prev_p.x;
+                        let dy = click_pos.y - prev_p.y;
+                        now.duration_since(prev_t) <= DOUBLE_CLICK_MAX_INTERVAL
+                            && (dx * dx + dy * dy) <= DOUBLE_CLICK_MAX_DIST_SQ
+                    });
+                    if is_double_click {
+                        state.last_left_click = None;
+                        state.drag_mode = None;
+                        state.last_cursor = None;
+                        self.tile.reset_3d_interaction();
+                        return (Status::Captured, None);
+                    }
+                    state.last_left_click = Some((now, click_pos));
+                } else {
+                    state.last_left_click = None;
+                }
+
+                state.drag_mode = Some(if state.modifiers.shift() {
+                    DragMode::Pan
+                } else {
+                    DragMode::Rotate
+                });
+                state.last_cursor = pos;
+                return (Status::Captured, None);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Right | mouse::Button::Middle,
+            )) if cursor.is_over(bounds) => {
+                state.drag_mode = Some(DragMode::Pan);
+                state.last_cursor = cursor.position();
+                return (Status::Captured, None);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
+            )) => {
+                if state.drag_mode.is_some() {
+                    state.drag_mode = None;
                     state.last_cursor = None;
                     return (Status::Captured, None);
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if state.is_dragging {
+                if let Some(mode) = state.drag_mode {
                     if let Some(last) = state.last_cursor {
                         let dx = f64::from(position.x - last.x);
                         let dy = f64::from(position.y - last.y);
-                        self.tile
-                            .apply_local_3d_rotation(-dx * DRAG_SENSITIVITY, dy * DRAG_SENSITIVITY);
+                        match mode {
+                            DragMode::Rotate => {
+                                self.tile.apply_local_3d_rotation(
+                                    -dx * DRAG_SENSITIVITY,
+                                    dy * DRAG_SENSITIVITY,
+                                );
+                            }
+                            DragMode::Pan => {
+                                self.tile.apply_local_3d_screen_pan(dx, dy, bounds);
+                            }
+                        }
                     }
                     state.last_cursor = Some(position);
                     return (Status::Captured, None);
@@ -301,12 +440,17 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Interaction {
-        if state.is_dragging {
-            Interaction::Grabbing
-        } else if cursor.is_over(bounds) {
-            Interaction::Grab
-        } else {
-            Interaction::Idle
+        match state.drag_mode {
+            Some(DragMode::Rotate) => Interaction::Grabbing,
+            Some(DragMode::Pan) => Interaction::Move,
+            None if cursor.is_over(bounds) => {
+                if state.modifiers.shift() {
+                    Interaction::Move
+                } else {
+                    Interaction::Grab
+                }
+            }
+            None => Interaction::Idle,
         }
     }
 }
@@ -315,6 +459,22 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
 ///
 /// Each tile maintains its own [`iced::widget::canvas::Cache`] (or GPU texture handle for images),
 /// so mutating one tile never forces unrelated static tiles to redraw.
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::{Chart3D, ChartTheme, GridItem, MultiChart, SingleChart};
+///
+/// let mut grid = MultiChart::new(vec![
+///     GridItem::from(SingleChart::new("2D")),
+///     GridItem::from(Chart3D::new("3D")),
+/// ])
+/// .with_theme(ChartTheme::dark());
+///
+/// grid.update_chart(0, |c| c.title = "Updated 2D".into()).expect("tile 0 is a 2D chart");
+/// grid.pan_3d(1, 0.2, 0.0, 0.0).expect("tile 1 is a 3D chart");
+/// assert_eq!(grid.effective_3d_pan(1), Some((0.2, 0.0, 0.0)));
+/// ```
 pub struct MultiChart {
     tiles: Vec<GridTile>,
     space_x: u32,
@@ -447,6 +607,12 @@ impl MultiChart {
     #[must_use]
     pub fn effective_3d_camera(&self, idx: usize) -> Option<(f64, f64, f64)> {
         self.tiles.get(idx).and_then(GridTile::effective_3d_camera)
+    }
+
+    /// Returns the current normalized 3D pan offset `(pan_x, pan_y, pan_z)` (in fractions of base axis spans).
+    #[must_use]
+    pub fn effective_3d_pan(&self, idx: usize) -> Option<(f64, f64, f64)> {
+        self.tiles.get(idx).and_then(GridTile::effective_3d_pan)
     }
 
     /// Returns a read-only reference to a raw image at `idx`, if present and of kind `Image`.
@@ -740,6 +906,34 @@ impl MultiChart {
         img.set_pixels(new_pixels)?;
         tile.refresh_image_handle();
         tile.invalidate();
+        Ok(())
+    }
+
+    /// Shifts the visible 3D volume of tile `idx` by normalized fractions `(delta_x, delta_y, delta_z)`
+    /// of its base axis spans and invalidates only that tile's cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn pan_3d(
+        &mut self,
+        idx: usize,
+        delta_x: f64,
+        delta_y: f64,
+        delta_z: f64,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        if !matches!(tile.item, GridItem::Chart3D(_)) {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart3D",
+            });
+        }
+        tile.apply_local_3d_pan(delta_x, delta_y, delta_z);
         Ok(())
     }
 
@@ -1216,5 +1410,129 @@ mod tests {
             );
         }
         assert_eq!(mc.tile_redraw_count(1), Some(2));
+    }
+
+    #[test]
+    fn local_3d_pan_and_double_click_reset_work_with_expected_directions() {
+        // pitch=0, yaw=0 => screen +X maps to +X, screen +Y (down) maps to -Y.
+        let c0 = Chart3D::new("Zero").view_orientation(0.0, 0.0);
+        let c1 = Chart3D::new("Sibling").view_orientation(0.5, 0.5);
+        let mut mc = MultiChart::new(vec![c0.into(), c1.into()]);
+
+        let view0 = Tile3DView {
+            tile: &mc.tiles[0],
+            theme: mc.theme,
+        };
+        let mut state0 = Tile3DInteractionState::default();
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 300.0,
+        };
+        let start = Point::new(150.0, 150.0);
+        // Drag right (+40) and up (-40): data follows cursor => window shifts -X and -Y.
+        let moved = Point::new(190.0, 110.0);
+
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            Cursor::Available(start),
+        );
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            <Tile3DView<'_> as Chart<()>>::mouse_interaction(
+                &view0,
+                &state0,
+                bounds,
+                Cursor::Available(start)
+            ),
+            Interaction::Move
+        );
+
+        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+            bounds,
+            Cursor::Available(moved),
+        );
+        assert_eq!(status, Status::Captured);
+
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            bounds,
+            Cursor::Available(moved),
+        );
+
+        let pan0 = mc.effective_3d_pan(0).expect("pan0");
+        assert!(pan0.0 < -0.1, "expected negative X window shift, got {pan0:?}");
+        assert!(pan0.1 < -0.1, "expected negative Y window shift, got {pan0:?}");
+        assert!(pan0.2.abs() < 1e-6);
+        assert_eq!(mc.effective_3d_pan(1), Some((0.0, 0.0, 0.0)));
+
+        // Shift + left click also enters pan mode
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+            bounds,
+            Cursor::Available(start),
+        );
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        assert_eq!(state0.drag_mode, Some(DragMode::Pan));
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty())),
+            bounds,
+            Cursor::Available(start),
+        );
+
+        // Double left-click resets pan, zoom, and rotation
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        let _ = <Tile3DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        assert_eq!(mc.effective_3d_pan(0), Some((0.0, 0.0, 0.0)));
+
+        // Programmatic pan_3d works and isolates sibling tile
+        assert!(mc.pan_3d(0, 0.25, -0.5, 0.1).is_ok());
+        assert_eq!(mc.effective_3d_pan(0), Some((0.25, -0.5, 0.1)));
+        assert_eq!(mc.effective_3d_pan(1), Some((0.0, 0.0, 0.0)));
     }
 }

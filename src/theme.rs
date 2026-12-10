@@ -3,6 +3,18 @@
 use plotters::prelude::{Color, RGBAColor, RGBColor};
 
 /// Visual color theme applied to 2D charts, 3D charts, and image tiles.
+///
+/// Use [`ChartTheme::light`] or [`ChartTheme::dark`] for built-in presets, or construct a custom
+/// theme by setting RGB color triples and alpha opacities directly.
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::{ChartTheme, MultiChart};
+///
+/// let grid = MultiChart::default().with_theme(ChartTheme::dark());
+/// assert_eq!(grid.theme(), ChartTheme::dark());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartTheme {
     /// Optional RGB background fill for each tile (`None` leaves the parent background).
@@ -60,25 +72,30 @@ impl ChartTheme {
         }
     }
 
+    /// Converts the optional background color into a `plotters` [`RGBColor`].
     pub(crate) fn background_rgb(&self) -> Option<RGBColor> {
         self.background.map(|[r, g, b]| RGBColor(r, g, b))
     }
 
+    /// Converts the foreground text/axis color into a `plotters` [`RGBColor`].
     pub(crate) fn foreground_rgb(&self) -> RGBColor {
         let [r, g, b] = self.foreground;
         RGBColor(r, g, b)
     }
 
+    /// Converts the grid color and clamped alpha into a `plotters` [`RGBAColor`].
     pub(crate) fn grid_rgba(&self) -> RGBAColor {
         let [r, g, b] = self.grid;
         RGBColor(r, g, b).mix(self.grid_alpha.clamp(0.0, 1.0))
     }
 
+    /// Converts the legend background color and clamped alpha into a `plotters` [`RGBAColor`].
     pub(crate) fn legend_bg_rgba(&self) -> RGBAColor {
         let [r, g, b] = self.legend_background;
         RGBColor(r, g, b).mix(self.legend_background_alpha.clamp(0.0, 1.0))
     }
 
+    /// Converts the legend border color and clamped alpha into a `plotters` [`RGBAColor`].
     pub(crate) fn legend_border_rgba(&self) -> RGBAColor {
         let [r, g, b] = self.legend_border;
         RGBColor(r, g, b).mix(self.legend_border_alpha.clamp(0.0, 1.0))

@@ -1,3 +1,14 @@
+//! Static multi-chart showcase using [`cartesius::run_static`].
+//!
+//! Displays a 6-tile grid featuring a log-log cubic smoothing spline chart, two trigonometric
+//! charts, a GPU-rendered RGB8 gradient image, polynomial curves, and a per-point colored bubble
+//! scatter plot with a manually clipped X-axis range.
+//!
+//! Run with:
+//! ```bash
+//! cargo run --example simplest
+//! ```
+
 use std::f32::consts::TAU;
 
 use cartesius::{
@@ -5,6 +16,7 @@ use cartesius::{
 };
 use spline_approx::CubicSmoothingSpline;
 
+/// Builds six sample tiles and opens them in a standalone static `iced` window.
 fn main() -> iced::Result {
     let bubble_points = (0..100).map(|i| {
         let angle = i as f32 / 100.0 * TAU * 4.0;
@@ -50,6 +62,7 @@ fn main() -> iced::Result {
     cartesius::run_static("Simple Iced Static Demo", multi_chart)
 }
 
+/// Creates a 2D chart showing `|sin(x)| + 2` and `|cos(x)| + 2` over `freq` periods.
 fn sample_trig_chart(title: &str, freq: f32) -> SingleChart {
     let mk = |label: &str, f: fn(f32) -> f32| -> Series {
         let points = (100..=400).map(|i| {
@@ -72,6 +85,7 @@ fn sample_trig_chart(title: &str, freq: f32) -> SingleChart {
     SingleChart::new(title).series(vec![mk("sin", f32::sin), mk("cos", f32::cos)])
 }
 
+/// Creates a 2D chart comparing quadratic (`x^2 + 5`) and cubic (`x^3 + 5`) curves.
 fn sample_poly_chart(title: &str) -> SingleChart {
     let s1 = Series::new(
         "x^2",
@@ -102,6 +116,7 @@ fn sample_poly_chart(title: &str) -> SingleChart {
     SingleChart::new(title).series(vec![s1, s2])
 }
 
+/// Generates a 200×150 RGB8 red-green gradient [`RawImage`].
 fn sample_gradient_image() -> RawImage {
     let width = 200;
     let height = 150;
@@ -118,6 +133,7 @@ fn sample_gradient_image() -> RawImage {
     RawImage::try_new("Test Gradient", width, height, pixels).expect("valid gradient buffer")
 }
 
+/// Builds a log-log chart combining raw sample markers with a cubic smoothing spline curve.
 fn sample_spline_chart(smooth: f32) -> SingleChart {
     let raw_x: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.5, 7.0, 8.0, 9.0];
     let raw_y: Vec<f32> = vec![2.3, 3.5, 3.3, 1.2, 4.5, 6.2, 1.1, 5.6, 7.2, 1.5];
@@ -164,6 +180,7 @@ fn sample_spline_chart(smooth: f32) -> SingleChart {
         .y_label("Y")
 }
 
+/// Returns `n` evenly spaced `f32` values spanning `[start, end]` inclusive.
 fn linspace_f32(start: f32, end: f32, n: usize) -> Vec<f32> {
     if n <= 1 {
         return vec![start];

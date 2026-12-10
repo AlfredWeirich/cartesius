@@ -3,13 +3,21 @@ name = "cartesius"
 version = "0.2.0"
 edition = "2024"
 
+description = "A tiny plotting library for Rust, providing a simple grid layout for various 2D and 3D charts."
+readme = "README.md"
+keywords = ["plot", "chart", "2d", "3d", "grid"]
+categories = ["graphics"]
+license = "MIT"
+
+
+
 [dependencies]
 iced = {version="0.13.1", features=["canvas", "tokio", "debug", "advanced","image"]}
 image = "0.25.9"
 plotters = "0.3.7"
 plotters-iced = "0.11.0"
 rand = "0.9.2"
-tiny_spline_approx = { git = "ssh://git@github.com/AlfredWeirich/tiny_spline_approx.git", branch = "master" }
+spline_approx = "0.2"
 
 [[bin]]
 name="main"

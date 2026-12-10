@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 // Import everything including PointData
-use tiny_plot_lib::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
+use cartesius::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
 
 // Ensure rand is in dependencies
 use rand::Rng;

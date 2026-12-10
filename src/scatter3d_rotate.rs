@@ -3,11 +3,11 @@ use iced::{
     Element, Event, Length, Point, Subscription, event, mouse,
     widget::{Column, container, text},
 };
-use tiny_plot_lib::Chart3D;
-use tiny_plot_lib::Point3D;
-use tiny_plot_lib::Series3D;
-use tiny_plot_lib::run_static;
-use tiny_plot_lib::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
+use cartesius::Chart3D;
+use cartesius::Point3D;
+use cartesius::Series3D;
+use cartesius::run_static;
+use cartesius::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
 
 // Assuming your library code is in a module named `my_charts`
 // mod my_charts;

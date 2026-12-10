@@ -2,16 +2,16 @@ use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 // 1. Updated imports: Added PointData
-use tiny_plot_lib::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
+use cartesius::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
 
 // Assuming this crate still exists in your project
-use tiny_spline_approx::CubicSmoothingSpline;
+use spline_approx::CubicSmoothingSpline;
 
 fn main() -> iced::Result {
     println!("Before charts");
 
     // Note: run_static must exist in tiny_plot_lib
-    let _ = tiny_plot_lib::run_static(
+    let _ = cartesius::run_static(
         "Simple Iced static Demo",
         MultiChart::new({
             let mut items: Vec<GridItem> = Vec::with_capacity(6);

@@ -1,9 +1,7 @@
 // 1. Updated imports: Added PointData
-use tiny_plot_lib::Chart3D;
-use tiny_plot_lib::Point3D;
-use tiny_plot_lib::Series3D;
-use tiny_plot_lib::run_static;
-use tiny_plot_lib::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
+use cartesius::{Chart3D, Point3D, Series3D};
+use cartesius::run_static;
+use cartesius::{GridItem, MultiChart, PointData, RawImage, Series, SeriesStyle, SingleChart};
 
 fn main() -> iced::Result {
     // ---------------------------------------------------------

@@ -177,8 +177,7 @@ pub(crate) fn transform_axis_2d(
     }
 }
 
-/// Resolves final, validated X and Y axis bounds for a 2D chart using its base bounds.
-#[cfg(test)]
+/// Resolves final, validated X and Y axis bounds for a 2D chart using its base (unzoomed) bounds.
 #[must_use]
 pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> (AxisBounds, AxisBounds) {
     resolve_2d_bounds_with_view(chart, View2DTransform::default())
@@ -216,6 +215,227 @@ pub(crate) fn resolve_2d_bounds_with_view(
     let x_range = transform_axis_2d(base_x, view.pan_x, view.zoom_x, chart.log_x());
     let y_range = transform_axis_2d(base_y, view.pan_y, view.zoom_y, chart.log_y());
     (x_range, y_range)
+}
+
+/// Maps a normalized plot-area fraction `frac ∈ [0.0, 1.0]` to a data coordinate along `range`,
+/// operating linearly for linear axes and exponentially in log10 space for logarithmic axes.
+#[must_use]
+pub(crate) fn screen_frac_to_data(frac: f64, range: AxisBounds, is_log: bool) -> f32 {
+    let frac = frac.clamp(0.0, 1.0);
+    if is_log && range.0 > 0.0 && range.1 > 0.0 {
+        let lo = f64::from(range.0).log10();
+        let hi = f64::from(range.1).log10();
+        10_f64.powf(lo + frac * (hi - lo)) as f32
+    } else {
+        (f64::from(range.0) + frac * (f64::from(range.1) - f64::from(range.0))) as f32
+    }
+}
+
+/// Maps a data coordinate `value` into a normalized plot-area fraction `∈ [0.0, 1.0]` along `range`.
+///
+/// Returns `None` if `value` is non-finite, non-positive on a logarithmic axis, or outside `range`.
+#[must_use]
+pub(crate) fn data_to_screen_frac(value: f32, range: AxisBounds, is_log: bool) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let frac = if is_log {
+        if value <= 0.0 || range.0 <= 0.0 || range.1 <= 0.0 {
+            return None;
+        }
+        let lo = f64::from(range.0).log10();
+        let hi = f64::from(range.1).log10();
+        let span = hi - lo;
+        if span.abs() < f64::EPSILON {
+            return None;
+        }
+        (f64::from(value).log10() - lo) / span
+    } else {
+        let lo = f64::from(range.0);
+        let hi = f64::from(range.1);
+        let span = hi - lo;
+        if span.abs() < f64::EPSILON {
+            return None;
+        }
+        (f64::from(value) - lo) / span
+    };
+
+    (0.0..=1.0).contains(&frac).then_some(frac)
+}
+
+/// Computes the updated [`View2DTransform`] produced by box-zooming onto the normalized plot
+/// sub-rectangle `x_fracs × y_fracs` (`0` = left/bottom, `1` = right/top).
+#[must_use]
+pub(crate) fn apply_box_zoom_2d(
+    current: View2DTransform,
+    x_fracs: (f64, f64),
+    y_fracs: (f64, f64),
+    min_zoom: f64,
+    max_zoom: f64,
+    max_pan: f64,
+) -> View2DTransform {
+    let (fx_lo, fx_hi) = if x_fracs.0 <= x_fracs.1 {
+        x_fracs
+    } else {
+        (x_fracs.1, x_fracs.0)
+    };
+    let (fy_lo, fy_hi) = if y_fracs.0 <= y_fracs.1 {
+        y_fracs
+    } else {
+        (y_fracs.1, y_fracs.0)
+    };
+
+    let zoom_axis = |pan: f64, zoom: f64, lo: f64, hi: f64| {
+        let span_frac = (hi - lo).clamp(1e-4, 1.0);
+        let win_lo = pan - 0.5 / zoom;
+        let sel_lo = win_lo + lo / zoom;
+        let sel_hi = win_lo + hi / zoom;
+        let new_zoom = (zoom / span_frac).clamp(min_zoom, max_zoom);
+        let new_pan = (0.5 * (sel_lo + sel_hi)).clamp(-max_pan, max_pan);
+        (new_pan, new_zoom)
+    };
+
+    let (pan_x, zoom_x) = zoom_axis(current.pan_x, current.zoom_x, fx_lo, fx_hi);
+    let (pan_y, zoom_y) = zoom_axis(current.pan_y, current.zoom_y, fy_lo, fy_hi);
+
+    View2DTransform {
+        pan_x,
+        pan_y,
+        zoom_x,
+        zoom_y,
+    }
+}
+
+/// Updates only the X-axis `(pan_x, zoom_x)` of `current` so that `target_chart` displays the
+/// exact visible data interval `vis_x`, preserving its independent Y-axis `(pan_y, zoom_y)`.
+#[must_use]
+pub(crate) fn sync_x_view_from_range(
+    target_chart: &SingleChart,
+    current: View2DTransform,
+    vis_x: AxisBounds,
+    min_zoom: f64,
+    max_zoom: f64,
+    max_pan: f64,
+) -> View2DTransform {
+    let (base_x, _) = resolve_2d_bounds(target_chart);
+    let is_log = target_chart.log_x();
+
+    let (base_lo, base_hi, vis_lo, vis_hi) = if is_log {
+        if base_x.0 <= 0.0 || base_x.1 <= 0.0 || vis_x.0 <= 0.0 || vis_x.1 <= 0.0 {
+            return current;
+        }
+        (
+            f64::from(base_x.0).log10(),
+            f64::from(base_x.1).log10(),
+            f64::from(vis_x.0).log10(),
+            f64::from(vis_x.1).log10(),
+        )
+    } else {
+        (
+            f64::from(base_x.0),
+            f64::from(base_x.1),
+            f64::from(vis_x.0),
+            f64::from(vis_x.1),
+        )
+    };
+
+    let base_span = base_hi - base_lo;
+    let vis_span = vis_hi - vis_lo;
+    if !base_span.is_finite()
+        || !vis_span.is_finite()
+        || base_span <= f64::EPSILON
+        || vis_span <= f64::EPSILON
+    {
+        return current;
+    }
+
+    let base_center = 0.5 * (base_lo + base_hi);
+    let vis_center = 0.5 * (vis_lo + vis_hi);
+
+    let zoom_x = (base_span / vis_span).clamp(min_zoom, max_zoom);
+    let pan_x = ((vis_center - base_center) / base_span).clamp(-max_pan, max_pan);
+
+    View2DTransform {
+        pan_x,
+        zoom_x,
+        ..current
+    }
+}
+
+/// Result of snapping a 2D hover cursor (or linked X crosshair) to the nearest visible data point.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NearestPointMatch {
+    /// Label of the matched series (may be empty).
+    pub series_label: String,
+    /// Data X coordinate of the snapped point.
+    pub x: f32,
+    /// Data Y coordinate of the snapped point.
+    pub y: f32,
+    /// Local tile X pixel coordinate of the snapped point.
+    pub screen_x: f32,
+    /// Local tile Y pixel coordinate of the snapped point.
+    pub screen_y: f32,
+    /// RGB display color of the snapped point or its series.
+    pub color: [u8; 3],
+}
+
+/// Finds the nearest visible data point in `chart` to a local cursor position inside `plot_rect`.
+///
+/// When `cursor_y` is `Some(py)` (direct hover on this tile), minimizes 2D Euclidean pixel
+/// distance within `snap_radius_px`. When `cursor_y` is `None` (linked X crosshair from a sibling
+/// tile), minimizes horizontal pixel distance to `cursor_x` within `snap_radius_px`.
+#[must_use]
+pub(crate) fn find_nearest_point_2d(
+    chart: &SingleChart,
+    view: View2DTransform,
+    plot_rect: (f32, f32, f32, f32),
+    cursor_x: f32,
+    cursor_y: Option<f32>,
+    snap_radius_px: f32,
+) -> Option<NearestPointMatch> {
+    let (plot_x0, plot_y0, plot_w, plot_h) = plot_rect;
+    let (x_range, y_range) = resolve_2d_bounds_with_view(chart, view);
+    let max_dist_sq = snap_radius_px * snap_radius_px;
+
+    let mut best_dist_sq = max_dist_sq;
+    let mut best: Option<NearestPointMatch> = None;
+
+    for (k, series) in chart.series.iter().enumerate() {
+        let series_rgb = crate::render_2d::series_rgb(series.style, k);
+        for p in series.points() {
+            let Some(fx) = data_to_screen_frac(p.x, x_range, chart.log_x()) else {
+                continue;
+            };
+            let Some(fy) = data_to_screen_frac(p.y, y_range, chart.log_y()) else {
+                continue;
+            };
+
+            let sx = plot_x0 + (fx as f32) * plot_w;
+            let sy = plot_y0 + (1.0 - fy as f32) * plot_h;
+            let dx = sx - cursor_x;
+            let dist_sq = match cursor_y {
+                Some(cy) => {
+                    let dy = sy - cy;
+                    dx * dx + dy * dy
+                }
+                None => dx * dx,
+            };
+
+            if dist_sq <= best_dist_sq {
+                best_dist_sq = dist_sq;
+                best = Some(NearestPointMatch {
+                    series_label: series.label.clone(),
+                    x: p.x,
+                    y: p.y,
+                    screen_x: sx,
+                    screen_y: sy,
+                    color: p.color.unwrap_or(series_rgb),
+                });
+            }
+        }
+    }
+
+    best
 }
 
 /// Validates that `[min, max]` is finite, ordered (`min < max`), and strictly positive when
@@ -823,5 +1043,63 @@ mod tests {
         // Log10 pan stays strictly positive even when panning far left
         let (neg_pan_lo, neg_pan_hi) = transform_axis_2d((1.0, 100.0), -2.0, 1.0, true);
         assert!(neg_pan_lo > 0.0 && neg_pan_lo < neg_pan_hi);
+    }
+
+    #[test]
+    fn find_nearest_point_2d_snaps_within_radius_and_supports_linked_x() {
+        let s = Series::new(
+            "wave",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([10, 20, 30]),
+            },
+        )
+        .with_points([(0.0, 0.0), (5.0, 5.0), (10.0, 10.0)]);
+        let chart = SingleChart::new("Snap")
+            .add_series(s)
+            .try_with_x_range(0.0, 10.0)
+            .expect("x")
+            .try_with_y_range(0.0, 10.0)
+            .expect("y");
+        let plot_rect = (0.0, 0.0, 100.0, 100.0);
+
+        // Direct hover near (50, 50) snaps to (5.0, 5.0)
+        let m = find_nearest_point_2d(
+            &chart,
+            View2DTransform::default(),
+            plot_rect,
+            54.0,
+            Some(47.0),
+            20.0,
+        )
+        .expect("snapped");
+        assert_eq!(m.series_label, "wave");
+        assert!((m.x - 5.0).abs() < 1e-5 && (m.y - 5.0).abs() < 1e-5);
+        assert_eq!(m.color, [10, 20, 30]);
+
+        // Far from any point returns None
+        assert!(
+            find_nearest_point_2d(
+                &chart,
+                View2DTransform::default(),
+                plot_rect,
+                50.0,
+                Some(10.0),
+                10.0,
+            )
+            .is_none()
+        );
+
+        // Linked-X mode ignores Y distance and snaps by X alone
+        let linked = find_nearest_point_2d(
+            &chart,
+            View2DTransform::default(),
+            plot_rect,
+            52.0,
+            None,
+            10.0,
+        )
+        .expect("linked snap");
+        assert!((linked.x - 5.0).abs() < 1e-5);
     }
 }

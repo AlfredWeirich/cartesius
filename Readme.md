@@ -116,12 +116,15 @@ fn view_grid<'a, Message: 'a>(grid: &'a MultiChart) -> Element<'a, Message> {
 
 ## Interactive 2D View
 
-Every `SingleChart` tile is also **interactive out of the box** — including inside `run_static` and on logarithmic axes:
+Every `SingleChart` tile is **interactive out of the box** — including inside `run_static` and on logarithmic axes — using a dedicated lightweight overlay layer so hover movement never forces Plotters to redraw the cached chart:
 
+- **Hover crosshair & nearest-point tooltip:** Hover inside any 2D chart tile to display a crosshair, snap to the nearest visible data point with a high-contrast marker ring, and read formatted `(x, y)` values and series labels in an auto-positioned tooltip (toggleable via `SingleChart::with_crosshair(bool)` or `MultiChart::set_all_crosshair(bool)`).
 - **Pan / move (left-, right-, or middle-click + drag):** Drag inside any 2D chart tile to pan the viewport (`Grab` / `Grabbing` cursor). Logarithmic axes pan smoothly in log10 space without ever crossing zero.
+- **Box zoom (`Cmd`/`Ctrl` + left-click + drag):** Sweep a selection rectangle (`Crosshair` cursor) to zoom directly onto that region.
 - **Cursor-centered scroll-wheel zoom:** Scroll to zoom both axes (`0.1×..=100.0×`) around the data point under the cursor. Hold **`Shift`** while scrolling to zoom only the X axis, or **`Alt`** (`Option`) to zoom only the Y axis.
+- **Synchronized X axes (`with_linked_x_group`):** Assign multiple 2D charts to the same named group (e.g. `.with_linked_x_group("signal")`) to keep X-axis panning, X-axis zooming, box-zooming, resets, and vertical hover crosshairs synchronized across the entire group while leaving each tile's Y axis independent.
 - **Double-click reset:** Double-click (left button) any 2D chart tile to return to its initial/auto-scaled bounds.
-- **Per-tile isolation & API:** Panning or zooming invalidates only that tile's cache; programmatic helpers `MultiChart::pan_2d`, `MultiChart::zoom_2d`, `MultiChart::effective_2d_pan`, `MultiChart::effective_2d_zoom`, and `MultiChart::reset_2d_view` are also available.
+- **Per-tile isolation & API:** Programmatic helpers `MultiChart::pan_2d`, `MultiChart::zoom_2d`, `MultiChart::effective_2d_pan`, `MultiChart::effective_2d_zoom`, `MultiChart::reset_2d_view`, `MultiChart::reset_all_2d_views`, and `MultiChart::set_all_crosshair` are also available.
 
 ---
 
@@ -171,6 +174,7 @@ fn main() -> iced::Result {
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example inspect_2d
 cargo run --example simplest
 cargo run --example hybrid
 cargo run --example scatter

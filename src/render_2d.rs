@@ -156,15 +156,22 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     );
 }
 
-/// Resolves the RGB color for series `idx`, falling back to `Palette99` when no explicit
+/// Resolves the `[r, g, b]` color for series `idx`, falling back to `Palette99` when no explicit
 /// color override is configured on `style`.
-fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
-    if let Some([r, g, b]) = style.color() {
-        RGBColor(r, g, b)
+#[must_use]
+pub(crate) fn series_rgb(style: SeriesStyle, idx: usize) -> [u8; 3] {
+    if let Some(rgb) = style.color() {
+        rgb
     } else {
         let (r, g, b) = Palette99::pick(idx).to_rgba().rgb();
-        RGBColor(r, g, b)
+        [r, g, b]
     }
+}
+
+/// Resolves the `plotters` [`RGBColor`] for series `idx`.
+fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
+    let [r, g, b] = series_rgb(style, idx);
+    RGBColor(r, g, b)
 }
 
 /// Draws a single 2D [`Series`] (line or scatter) into `chart`, clipping polylines against

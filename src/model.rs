@@ -444,7 +444,7 @@ impl Series3D {
 }
 
 /// Configuration and data for a 2D Cartesian chart tile.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SingleChart {
     /// Optional caption drawn at the top of the chart.
     pub title: String,
@@ -462,6 +462,29 @@ pub struct SingleChart {
     x_max: Option<f32>,
     y_min: Option<f32>,
     y_max: Option<f32>,
+    linked_x_group: Option<String>,
+    crosshair: bool,
+}
+
+impl Default for SingleChart {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            series: Vec::new(),
+            x_axis_label: None,
+            y_axis_label: None,
+            log_x: false,
+            log_y: false,
+            log_x_key_points: None,
+            log_y_key_points: None,
+            x_min: None,
+            x_max: None,
+            y_min: None,
+            y_max: None,
+            linked_x_group: None,
+            crosshair: true,
+        }
+    }
 }
 
 impl SingleChart {
@@ -618,6 +641,40 @@ impl SingleChart {
     #[must_use]
     pub fn y_max(&self) -> Option<f32> {
         self.y_max
+    }
+
+    /// Assigns this chart to a named X-axis synchronization group.
+    ///
+    /// All 2D charts sharing the same `group` name automatically synchronize X-axis panning,
+    /// X-axis zooming, box-zooming, resets, and hover crosshairs.
+    #[must_use]
+    pub fn with_linked_x_group(mut self, group: impl Into<String>) -> Self {
+        self.linked_x_group = Some(group.into());
+        self
+    }
+
+    /// Returns the X-axis synchronization group name, if assigned.
+    #[must_use]
+    pub fn linked_x_group(&self) -> Option<&str> {
+        self.linked_x_group.as_deref()
+    }
+
+    /// Enables or disables the interactive hover crosshair and nearest-point tooltip (enabled by default).
+    #[must_use]
+    pub fn with_crosshair(mut self, enabled: bool) -> Self {
+        self.crosshair = enabled;
+        self
+    }
+
+    /// Sets whether the interactive hover crosshair and tooltip are enabled.
+    pub fn set_crosshair(&mut self, enabled: bool) {
+        self.crosshair = enabled;
+    }
+
+    /// Returns whether the interactive hover crosshair and tooltip are enabled.
+    #[must_use]
+    pub fn crosshair(&self) -> bool {
+        self.crosshair
     }
 }
 

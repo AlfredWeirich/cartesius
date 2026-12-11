@@ -10,8 +10,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use iced::event::Status;
 use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
-use iced::widget::canvas::{Cache, Event};
-use iced::widget::{Column, Row, Space, container, image as iced_image, text};
+use iced::widget::canvas::{self, Cache, Event, Frame, Geometry};
+use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, text};
 use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
 use plotters::coord::Shift;
 use plotters::coord::ranged3d::ProjectionMatrixBuilder;
@@ -19,8 +19,12 @@ use plotters::prelude::*;
 use plotters_iced::{Chart, ChartWidget, DrawingArea};
 
 use crate::error::CartesiusError;
-use crate::layout::{View2DTransform, calculate_grid};
+use crate::layout::{
+    View2DTransform, apply_box_zoom_2d, calculate_grid, resolve_2d_bounds_with_view,
+    screen_frac_to_data, sync_x_view_from_range,
+};
 use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
+use crate::overlay_2d::{Hover2D, draw_2d_overlay};
 use crate::render_2d::{draw_single_chart, plot_margins_2d};
 use crate::render_3d::{Camera3DView, MAX_SAFE_PROJECTION_SCALE, draw_single_chart_3d};
 use crate::theme::ChartTheme;
@@ -29,6 +33,7 @@ const MIN_TILE_PX: u32 = 60;
 const MIN_2D_ZOOM: f64 = 0.1;
 const MAX_2D_ZOOM: f64 = 100.0;
 const MAX_2D_PAN: f64 = 50.0;
+const MIN_BOX_ZOOM_PX: f32 = 8.0;
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.05;
 const MIN_3D_ZOOM: f64 = 0.25;
 const MAX_3D_ZOOM: f64 = 20.0;
@@ -86,6 +91,7 @@ struct GridTile {
     cache_generation: Cell<u64>,
     image_handle: Option<iced_image::Handle>,
     view_2d: Cell<View2DTransform>,
+    hover_2d: Cell<Option<Hover2D>>,
     camera_delta: Cell<Interactive3DDelta>,
 }
 
@@ -96,6 +102,7 @@ impl fmt::Debug for GridTile {
             .field("redraw_count", &self.redraw_count.get())
             .field("cache_generation", &self.cache_generation.get())
             .field("view_2d", &self.view_2d.get())
+            .field("hover_2d", &self.hover_2d.get())
             .field("camera_delta", &self.camera_delta.get())
             .finish_non_exhaustive()
     }
@@ -114,6 +121,7 @@ impl GridTile {
             cache_generation: Cell::new(0),
             image_handle,
             view_2d: Cell::new(View2DTransform::default()),
+            hover_2d: Cell::new(None),
             camera_delta: Cell::new(Interactive3DDelta::default()),
         }
     }
@@ -335,25 +343,138 @@ impl GridTile {
         self.view_2d.set(View2DTransform::default());
         self.invalidate();
     }
+
+    /// Applies a 2D box-zoom defined by two tile-local corners `(start_local, end_local)` inside
+    /// `bounds`, returning `true` if the rectangle met the minimum pixel threshold.
+    fn apply_local_2d_box_zoom(
+        &self,
+        start_local: Point,
+        end_local: Point,
+        bounds: Rectangle,
+    ) -> bool {
+        let Some((plot_x0, plot_y0, plot_w, plot_h)) = self.local_plot_rect_2d(bounds) else {
+            return false;
+        };
+        let dx = (end_local.x - start_local.x).abs();
+        let dy = (end_local.y - start_local.y).abs();
+        if dx < MIN_BOX_ZOOM_PX || dy < MIN_BOX_ZOOM_PX {
+            return false;
+        }
+
+        let fx0 = f64::from((start_local.x - plot_x0) / plot_w).clamp(0.0, 1.0);
+        let fx1 = f64::from((end_local.x - plot_x0) / plot_w).clamp(0.0, 1.0);
+        let fy0 = f64::from(1.0 - (start_local.y - plot_y0) / plot_h).clamp(0.0, 1.0);
+        let fy1 = f64::from(1.0 - (end_local.y - plot_y0) / plot_h).clamp(0.0, 1.0);
+
+        if (fx1 - fx0).abs() < 1e-4 || (fy1 - fy0).abs() < 1e-4 {
+            return false;
+        }
+
+        let next = apply_box_zoom_2d(
+            self.view_2d.get(),
+            (fx0, fx1),
+            (fy0, fy1),
+            MIN_2D_ZOOM,
+            MAX_2D_ZOOM,
+            MAX_2D_PAN,
+        );
+        self.view_2d.set(next);
+        self.invalidate();
+        true
+    }
+
+    /// Computes the `(plot_x0, plot_y0, plot_w, plot_h)` rectangle in tile-local coordinates
+    /// (`(0, 0)` at the tile's top-left corner).
+    fn local_plot_rect_2d(&self, bounds: Rectangle) -> Option<(f32, f32, f32, f32)> {
+        let GridItem::Chart(chart) = &self.item else {
+            return None;
+        };
+        let (left, top, bottom) = plot_margins_2d(chart);
+        let plot_x0 = left as f32;
+        let plot_y0 = top as f32;
+        let plot_w = (bounds.width - left as f32).max(1.0);
+        let plot_h = (bounds.height - top as f32 - bottom as f32).max(1.0);
+        Some((plot_x0, plot_y0, plot_w, plot_h))
+    }
 }
 
-/// Widget-local mouse and keyboard modifier state tracked by `iced` for a 2D tile.
-#[derive(Default)]
-struct Tile2DInteractionState {
-    is_panning: bool,
-    last_cursor: Option<Point>,
-    modifiers: keyboard::Modifiers,
-    last_left_click: Option<(Instant, Point)>,
+/// Synchronizes the visible X-axis data range of all sibling 2D tiles sharing the same
+/// `linked_x_group` as `tiles[source_idx]`, leaving each tile's Y-axis transform independent.
+fn sync_linked_x_tiles(tiles: &[GridTile], source_idx: usize) {
+    let Some(source_tile) = tiles.get(source_idx) else {
+        return;
+    };
+    let GridItem::Chart(source_chart) = &source_tile.item else {
+        return;
+    };
+    let Some(group) = source_chart.linked_x_group() else {
+        return;
+    };
+
+    let (vis_x, _) = resolve_2d_bounds_with_view(source_chart, source_tile.view_2d.get());
+
+    for (idx, tile) in tiles.iter().enumerate() {
+        if idx == source_idx {
+            continue;
+        }
+        let GridItem::Chart(target_chart) = &tile.item else {
+            continue;
+        };
+        if target_chart.linked_x_group() != Some(group) {
+            continue;
+        }
+
+        let next = sync_x_view_from_range(
+            target_chart,
+            tile.view_2d.get(),
+            vis_x,
+            MIN_2D_ZOOM,
+            MAX_2D_ZOOM,
+            MAX_2D_PAN,
+        );
+        tile.view_2d.set(next);
+        tile.invalidate();
+    }
 }
 
-/// `plotters-iced` [`Chart`] adapter for rendering an interactive 2D chart tile with its own cache.
+/// Propagates or clears the synchronized hover X crosshair coordinate across all sibling 2D tiles
+/// sharing `tiles[source_idx]`'s `linked_x_group`, without invalidating any chart canvas cache.
+fn sync_linked_x_hover(tiles: &[GridTile], source_idx: usize, data_x: Option<f32>) {
+    let Some(source_tile) = tiles.get(source_idx) else {
+        return;
+    };
+    let GridItem::Chart(source_chart) = &source_tile.item else {
+        return;
+    };
+    let Some(group) = source_chart.linked_x_group() else {
+        return;
+    };
+
+    let linked_hover = data_x.map(|x| Hover2D::LinkedX { data_x: x });
+    for (idx, tile) in tiles.iter().enumerate() {
+        if idx == source_idx {
+            continue;
+        }
+        let GridItem::Chart(target_chart) = &tile.item else {
+            continue;
+        };
+        if target_chart.linked_x_group() == Some(group) {
+            tile.hover_2d.set(linked_hover);
+        }
+    }
+}
+
+/// Pure cached `plotters-iced` [`Chart`] adapter for rendering a single 2D chart tile.
+///
+/// Interactive mouse events and overlays (crosshair, nearest-point tooltip, box zoom) are handled
+/// by [`Tile2DOverlay`] layered above this widget so hover movement never invalidates the chart cache.
 struct Tile2DView<'a> {
     tile: &'a GridTile,
     theme: ChartTheme,
 }
 
 impl<Message> Chart<Message> for Tile2DView<'_> {
-    type State = Tile2DInteractionState;
+    type State = ();
 
     fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
 
@@ -384,6 +505,50 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
             draw_single_chart(chart, self.tile.view_2d.get(), &root, &self.theme);
         }
     }
+}
+
+/// Active mouse drag gesture inside a 2D chart overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DragMode2D {
+    /// Dragging pans the 2D viewport.
+    Pan,
+    /// `Cmd`/`Ctrl` + left-click drag sweeps a selection rectangle to box-zoom into.
+    BoxZoom {
+        /// Starting corner in tile-local pixel coordinates.
+        start: Point,
+        /// Current cursor corner in tile-local pixel coordinates.
+        current: Point,
+    },
+}
+
+/// Widget-local mouse and keyboard modifier state tracked by `iced` for a 2D overlay tile.
+#[derive(Default)]
+struct Tile2DOverlayState {
+    drag_mode: Option<DragMode2D>,
+    last_cursor: Option<Point>,
+    modifiers: keyboard::Modifiers,
+    last_left_click: Option<(Instant, Point)>,
+    was_local_hovered: bool,
+}
+
+/// Lightweight `iced::widget::canvas::Program` layered over [`Tile2DView`] to handle 2D pan,
+/// cursor-centered zoom, box zoom, linked-X synchronization, hover crosshairs, and tooltips
+/// without forcing Plotters redraws on hover.
+struct Tile2DOverlay<'a> {
+    tiles: &'a [GridTile],
+    tile_idx: usize,
+    theme: ChartTheme,
+}
+
+impl Tile2DOverlay<'_> {
+    /// Returns the tile owned by this overlay.
+    fn tile(&self) -> &GridTile {
+        &self.tiles[self.tile_idx]
+    }
+}
+
+impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
+    type State = Tile2DOverlayState;
 
     fn update(
         &self,
@@ -392,6 +557,8 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> (Status, Option<Message>) {
+        let tile = self.tile();
+
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = modifiers;
@@ -400,6 +567,18 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
                 if cursor.is_over(bounds) =>
             {
                 let pos = cursor.position();
+                if state.modifiers.command()
+                    && let Some(local) = cursor.position_in(bounds)
+                {
+                    state.last_left_click = None;
+                    state.drag_mode = Some(DragMode2D::BoxZoom {
+                        start: local,
+                        current: local,
+                    });
+                    state.last_cursor = pos;
+                    return (Status::Captured, None);
+                }
+
                 if let Some(click_pos) = pos {
                     let now = Instant::now();
                     let is_double_click = state.last_left_click.is_some_and(|(prev_t, prev_p)| {
@@ -410,42 +589,99 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
                     });
                     if is_double_click {
                         state.last_left_click = None;
-                        state.is_panning = false;
+                        state.drag_mode = None;
                         state.last_cursor = None;
-                        self.tile.reset_2d_interaction();
+                        tile.reset_2d_interaction();
+                        sync_linked_x_tiles(self.tiles, self.tile_idx);
                         return (Status::Captured, None);
                     }
                     state.last_left_click = Some((now, click_pos));
                 }
 
-                state.is_panning = true;
+                state.drag_mode = Some(DragMode2D::Pan);
                 state.last_cursor = pos;
                 return (Status::Captured, None);
             }
             Event::Mouse(mouse::Event::ButtonPressed(
                 mouse::Button::Right | mouse::Button::Middle,
             )) if cursor.is_over(bounds) => {
-                state.is_panning = true;
+                state.drag_mode = Some(DragMode2D::Pan);
                 state.last_cursor = cursor.position();
                 return (Status::Captured, None);
             }
             Event::Mouse(mouse::Event::ButtonReleased(
                 mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
             )) => {
-                if state.is_panning {
-                    state.is_panning = false;
+                if let Some(mode) = state.drag_mode.take() {
                     state.last_cursor = None;
+                    if let DragMode2D::BoxZoom { start, current } = mode
+                        && tile.apply_local_2d_box_zoom(start, current, bounds)
+                    {
+                        sync_linked_x_tiles(self.tiles, self.tile_idx);
+                    }
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.was_local_hovered {
+                    state.was_local_hovered = false;
+                    tile.hover_2d.set(None);
+                    sync_linked_x_hover(self.tiles, self.tile_idx, None);
                     return (Status::Captured, None);
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                if state.is_panning {
-                    if let Some(last) = state.last_cursor {
-                        let dx = f64::from(position.x - last.x);
-                        let dy = f64::from(position.y - last.y);
-                        self.tile.apply_local_2d_screen_pan(dx, dy, bounds);
+                if let Some(mode) = &mut state.drag_mode {
+                    match mode {
+                        DragMode2D::Pan => {
+                            if let Some(last) = state.last_cursor {
+                                let dx = f64::from(position.x - last.x);
+                                let dy = f64::from(position.y - last.y);
+                                tile.apply_local_2d_screen_pan(dx, dy, bounds);
+                                sync_linked_x_tiles(self.tiles, self.tile_idx);
+                            }
+                            state.last_cursor = Some(position);
+                            return (Status::Captured, None);
+                        }
+                        DragMode2D::BoxZoom { current, .. } => {
+                            *current = Point::new(position.x - bounds.x, position.y - bounds.y);
+                            state.last_cursor = Some(position);
+                            return (Status::Captured, None);
+                        }
                     }
-                    state.last_cursor = Some(position);
+                }
+
+                if let Some(local) = cursor.position_in(bounds) {
+                    state.was_local_hovered = true;
+                    tile.hover_2d.set(Some(Hover2D::Local {
+                        x: local.x,
+                        y: local.y,
+                    }));
+
+                    if let (GridItem::Chart(chart), Some((plot_x0, plot_y0, plot_w, plot_h))) =
+                        (&tile.item, tile.local_plot_rect_2d(bounds))
+                    {
+                        let inside_plot = local.x >= plot_x0
+                            && local.x <= plot_x0 + plot_w
+                            && local.y >= plot_y0
+                            && local.y <= plot_y0 + plot_h;
+                        let linked_x = if inside_plot && chart.crosshair() {
+                            let (x_range, _) =
+                                resolve_2d_bounds_with_view(chart, tile.view_2d.get());
+                            let fx = f64::from((local.x - plot_x0) / plot_w);
+                            Some(screen_frac_to_data(fx, x_range, chart.log_x()))
+                        } else {
+                            None
+                        };
+                        sync_linked_x_hover(self.tiles, self.tile_idx, linked_x);
+                        if chart.crosshair() {
+                            return (Status::Captured, None);
+                        }
+                    }
+                } else if state.was_local_hovered {
+                    state.was_local_hovered = false;
+                    tile.hover_2d.set(None);
+                    sync_linked_x_hover(self.tiles, self.tile_idx, None);
                     return (Status::Captured, None);
                 }
             }
@@ -463,7 +699,7 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
                     (factor, factor)
                 };
 
-                let (fx, fy) = match (cursor.position(), self.tile.plot_rect_2d(bounds)) {
+                let (fx, fy) = match (cursor.position(), tile.plot_rect_2d(bounds)) {
                     (Some(pos), Some((plot_x0, plot_y0, plot_w, plot_h))) => {
                         let fx = f64::from((pos.x - plot_x0) / plot_w).clamp(0.0, 1.0);
                         let fy = f64::from(1.0 - (pos.y - plot_y0) / plot_h).clamp(0.0, 1.0);
@@ -472,7 +708,10 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
                     _ => (0.5, 0.5),
                 };
 
-                self.tile.apply_local_2d_zoom_at(factor_x, factor_y, fx, fy);
+                tile.apply_local_2d_zoom_at(factor_x, factor_y, fx, fy);
+                if (factor_x - 1.0).abs() > f64::EPSILON {
+                    sync_linked_x_tiles(self.tiles, self.tile_idx);
+                }
                 return (Status::Captured, None);
             }
             _ => {}
@@ -481,18 +720,60 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
         (Status::Ignored, None)
     }
 
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let tile = self.tile();
+        let GridItem::Chart(chart) = &tile.item else {
+            return Vec::new();
+        };
+        let Some(plot_rect) = tile.local_plot_rect_2d(bounds) else {
+            return Vec::new();
+        };
+        let box_zoom = match state.drag_mode {
+            Some(DragMode2D::BoxZoom { start, current }) => Some((start, current)),
+            _ => None,
+        };
+        let hover = tile.hover_2d.get();
+        if box_zoom.is_none() && (hover.is_none() || !chart.crosshair()) {
+            return Vec::new();
+        }
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        draw_2d_overlay(
+            &mut frame,
+            chart,
+            tile.view_2d.get(),
+            plot_rect,
+            hover,
+            box_zoom,
+            &self.theme,
+        );
+        vec![frame.into_geometry()]
+    }
+
     fn mouse_interaction(
         &self,
         state: &Self::State,
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Interaction {
-        if state.is_panning {
-            Interaction::Grabbing
-        } else if cursor.is_over(bounds) {
-            Interaction::Grab
-        } else {
-            Interaction::Idle
+        match state.drag_mode {
+            Some(DragMode2D::Pan) => Interaction::Grabbing,
+            Some(DragMode2D::BoxZoom { .. }) => Interaction::Crosshair,
+            None if cursor.is_over(bounds) => {
+                if state.modifiers.command() {
+                    Interaction::Crosshair
+                } else {
+                    Interaction::Grab
+                }
+            }
+            None => Interaction::Idle,
         }
     }
 }
@@ -1164,11 +1445,14 @@ impl MultiChart {
             });
         }
         tile.apply_local_2d_pan(delta_x, delta_y);
+        if delta_x.abs() > f64::EPSILON {
+            sync_linked_x_tiles(&self.tiles, idx);
+        }
         Ok(())
     }
 
-    /// Zooms the 2D chart tile at `idx` around its center by `(factor_x, factor_y)` and
-    /// invalidates only that tile's cache.
+    /// Zooms the 2D chart tile at `idx` around its center by `(factor_x, factor_y)`, invalidating
+    /// only affected tile caches (including sibling tiles in the same `linked_x_group` when X changes).
     ///
     /// # Errors
     ///
@@ -1191,10 +1475,14 @@ impl MultiChart {
             });
         }
         tile.apply_local_2d_zoom_at(factor_x, factor_y, 0.5, 0.5);
+        if (factor_x - 1.0).abs() > f64::EPSILON {
+            sync_linked_x_tiles(&self.tiles, idx);
+        }
         Ok(())
     }
 
-    /// Resets any local mouse pan/zoom offset on the 2D chart tile at `idx`.
+    /// Resets any local mouse pan/zoom offset on the 2D chart tile at `idx` (and synchronizes
+    /// X axes of sibling tiles in the same `linked_x_group`).
     ///
     /// # Errors
     ///
@@ -1212,7 +1500,29 @@ impl MultiChart {
             });
         }
         tile.reset_2d_interaction();
+        sync_linked_x_tiles(&self.tiles, idx);
         Ok(())
+    }
+
+    /// Resets interactive pan and zoom offsets on all 2D chart tiles in the grid.
+    pub fn reset_all_2d_views(&mut self) {
+        for tile in &self.tiles {
+            if matches!(tile.item, GridItem::Chart(_)) {
+                tile.reset_2d_interaction();
+            }
+        }
+    }
+
+    /// Enables or disables the interactive hover crosshair and tooltip on all 2D chart tiles.
+    pub fn set_all_crosshair(&mut self, enabled: bool) {
+        for tile in &mut self.tiles {
+            if let GridItem::Chart(chart) = &mut tile.item {
+                chart.set_crosshair(enabled);
+                if !enabled {
+                    tile.hover_2d.set(None);
+                }
+            }
+        }
     }
 
     /// Shifts the visible 3D volume of tile `idx` by normalized fractions `(delta_x, delta_y, delta_z)`
@@ -1343,8 +1653,8 @@ impl MultiChart {
 
             for c in 0..cols {
                 let idx = r * cols + c;
-                if let Some(tile) = self.tiles.get(idx) {
-                    row = row.push(self.tile_element(tile));
+                if self.tiles.get(idx).is_some() {
+                    row = row.push(self.tile_element(idx));
                 } else {
                     row = row.push(Space::new(Length::Fill, Length::Fill));
                 }
@@ -1355,15 +1665,34 @@ impl MultiChart {
         grid.into()
     }
 
-    fn tile_element<'a, Message: 'a>(&'a self, tile: &'a GridTile) -> Element<'a, Message> {
+    fn tile_element<'a, Message: 'a>(&'a self, tile_idx: usize) -> Element<'a, Message> {
+        let tile = &self.tiles[tile_idx];
         match &tile.item {
-            GridItem::Chart(_) => ChartWidget::new(Tile2DView {
-                tile,
-                theme: self.theme,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+            GridItem::Chart(_) => {
+                let base_chart: Element<'a, Message> = ChartWidget::new(Tile2DView {
+                    tile,
+                    theme: self.theme,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+
+                let overlay: Element<'a, Message> = canvas::Canvas::new(Tile2DOverlay {
+                    tiles: &self.tiles,
+                    tile_idx,
+                    theme: self.theme,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+
+                Stack::new()
+                    .push(base_chart)
+                    .push(overlay)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
             GridItem::Chart3D(_) => ChartWidget::new(Tile3DView {
                 tile,
                 theme: self.theme,
@@ -1678,11 +2007,7 @@ mod tests {
                 tile: &mc.tiles[0],
                 theme: mc.theme,
             };
-            <Tile2DView<'_> as Chart<()>>::draw_chart(
-                &view,
-                &Tile2DInteractionState::default(),
-                root,
-            );
+            <Tile2DView<'_> as Chart<()>>::draw_chart(&view, &(), root);
         }
         assert_eq!(mc.tile_redraw_count(0), Some(1));
         assert_eq!(mc.tile_redraw_count(1), Some(0));
@@ -1853,11 +2178,6 @@ mod tests {
             SingleChart::new("2D Right").into(),
         ]);
 
-        let view0 = Tile2DView {
-            tile: &mc.tiles[0],
-            theme: mc.theme,
-        };
-        let mut state0 = Tile2DInteractionState::default();
         let bounds = Rectangle {
             x: 0.0,
             y: 0.0,
@@ -1868,78 +2188,86 @@ mod tests {
         // Drag right (+60px) and up (-40px): data follows cursor => window shifts -X and -Y.
         let moved = Point::new(245.0, 84.0);
 
-        let (status, _) = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            bounds,
-            Cursor::Available(start),
-        );
-        assert_eq!(status, Status::Captured);
-        assert_eq!(
-            <Tile2DView<'_> as Chart<()>>::mouse_interaction(
-                &view0,
-                &state0,
+        {
+            let overlay0 = Tile2DOverlay {
+                tiles: &mc.tiles,
+                tile_idx: 0,
+                theme: mc.theme,
+            };
+            let mut state0 = Tile2DOverlayState::default();
+
+            let (status, _) = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 bounds,
-                Cursor::Available(start)
-            ),
-            Interaction::Grabbing
-        );
+                Cursor::Available(start),
+            );
+            assert_eq!(status, Status::Captured);
+            assert_eq!(
+                <Tile2DOverlay<'_> as canvas::Program<()>>::mouse_interaction(
+                    &overlay0,
+                    &state0,
+                    bounds,
+                    Cursor::Available(start)
+                ),
+                Interaction::Grabbing
+            );
 
-        let _ = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Mouse(mouse::Event::CursorMoved { position: moved }),
-            bounds,
-            Cursor::Available(moved),
-        );
-        let _ = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            bounds,
-            Cursor::Available(moved),
-        );
+            let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+                bounds,
+                Cursor::Available(moved),
+            );
+            let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                Cursor::Available(moved),
+            );
 
-        let pan0 = mc.effective_2d_pan(0).expect("pan0");
-        assert!((pan0.0 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
-        assert!((pan0.1 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
-        assert_eq!(mc.effective_2d_pan(1), Some((0.0, 0.0)));
-        assert_eq!(mc.tile_cache_generation(1), Some(0));
+            let pan0 = mc.effective_2d_pan(0).expect("pan0");
+            assert!((pan0.0 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
+            assert!((pan0.1 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
+            assert_eq!(mc.effective_2d_pan(1), Some((0.0, 0.0)));
+            assert_eq!(mc.tile_cache_generation(1), Some(0));
 
-        // Reset via double-click, then verify cursor-centered zoom keeps right edge fixed
-        let _ = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            bounds,
-            Cursor::Available(start),
-        );
-        assert_eq!(mc.effective_2d_pan(0), Some((0.0, 0.0)));
+            // Reset via double-click, then verify cursor-centered zoom keeps right edge fixed
+            let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                bounds,
+                Cursor::Available(start),
+            );
+            assert_eq!(mc.effective_2d_pan(0), Some((0.0, 0.0)));
 
-        // Shift + wheel zooms only X axis (anchor near right edge, strictly inside bounds)
-        let right_edge = Cursor::Available(Point::new(334.0, 124.0));
-        let _ = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
-            bounds,
-            right_edge,
-        );
-        let _ = <Tile2DView<'_> as Chart<()>>::update(
-            &view0,
-            &mut state0,
-            Event::Mouse(mouse::Event::WheelScrolled {
-                delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
-            }),
-            bounds,
-            right_edge,
-        );
-        let zoom0 = mc.effective_2d_zoom(0).expect("zoom0");
-        assert!(zoom0.0 > 1.1);
-        assert!((zoom0.1 - 1.0).abs() < 1e-6);
-        // Right-edge anchor (fx=1.0) shifts pan_x positively so the right edge stays pinned
-        assert!(mc.effective_2d_pan(0).expect("pan0").0 > 0.0);
+            // Shift + wheel zooms only X axis (anchor near right edge, strictly inside bounds)
+            let right_edge = Cursor::Available(Point::new(334.0, 124.0));
+            let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+                bounds,
+                right_edge,
+            );
+            let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+                &overlay0,
+                &mut state0,
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
+                }),
+                bounds,
+                right_edge,
+            );
+            let zoom0 = mc.effective_2d_zoom(0).expect("zoom0");
+            assert!(zoom0.0 > 1.1);
+            assert!((zoom0.1 - 1.0).abs() < 1e-6);
+            assert!(mc.effective_2d_pan(0).expect("pan0").0 > 0.0);
+        }
 
         // Programmatic API works and isolates sibling tile
         assert!(mc.reset_2d_view(0).is_ok());
@@ -1948,5 +2276,119 @@ mod tests {
         assert_eq!(mc.effective_2d_pan(0), Some((0.3, -0.1)));
         assert_eq!(mc.effective_2d_zoom(0), Some((2.0, 4.0)));
         assert_eq!(mc.effective_2d_zoom(1), Some((1.0, 1.0)));
+    }
+
+    #[test]
+    fn box_zoom_and_linked_x_groups_synchronize_view_and_hover_without_chart_redraws() {
+        let mk_chart = |title: &str, group: Option<&str>| {
+            let s = Series::new(
+                "sig",
+                SeriesStyle::Line {
+                    width: 2,
+                    color: None,
+                },
+            )
+            .with_points([(0.0, 0.0), (10.0, 10.0)]);
+            let mut chart = SingleChart::new(title)
+                .add_series(s)
+                .try_with_x_range(0.0, 10.0)
+                .expect("valid x")
+                .try_with_y_range(0.0, 10.0)
+                .expect("valid y");
+            if let Some(g) = group {
+                chart = chart.with_linked_x_group(g);
+            }
+            chart
+        };
+
+        let mc = MultiChart::new(vec![
+            mk_chart("Linked A", Some("time")).into(),
+            mk_chart("Linked B", Some("time")).into(),
+            mk_chart("Independent", None).into(),
+        ]);
+
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 335.0, // plot_x in [35, 335] (w=300)
+            height: 249.0, // plot_y in [24, 224] (h=200)
+        };
+        let overlay0 = Tile2DOverlay {
+            tiles: &mc.tiles,
+            tile_idx: 0,
+            theme: mc.theme,
+        };
+        let mut state0 = Tile2DOverlayState::default();
+
+        // 1. Hovering in tile 0 updates linked hover in tile 1 without invalidating ANY chart cache
+        let hover_pt = Point::new(185.0, 124.0); // fx = 0.5 -> data_x = 5.0
+        let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
+            &mut state0,
+            Event::Mouse(mouse::Event::CursorMoved { position: hover_pt }),
+            bounds,
+            Cursor::Available(hover_pt),
+        );
+        assert_eq!(mc.tile_cache_generation(0), Some(0));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+        assert_eq!(mc.tile_cache_generation(2), Some(0));
+        assert!(matches!(mc.tiles[0].hover_2d.get(), Some(Hover2D::Local { .. })));
+        assert!(matches!(
+            mc.tiles[1].hover_2d.get(),
+            Some(Hover2D::LinkedX { data_x }) if (data_x - 5.0).abs() < 1e-3
+        ));
+        assert_eq!(mc.tiles[2].hover_2d.get(), None);
+
+        // 2. Cmd/Ctrl + drag box-zoom over right half [185..335] and upper half [24..124]
+        let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
+            &mut state0,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::COMMAND)),
+            bounds,
+            Cursor::Available(Point::new(185.0, 24.0)),
+        );
+        let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(Point::new(185.0, 24.0)),
+        );
+        assert_eq!(
+            <Tile2DOverlay<'_> as canvas::Program<()>>::mouse_interaction(
+                &overlay0,
+                &state0,
+                bounds,
+                Cursor::Available(Point::new(185.0, 24.0))
+            ),
+            Interaction::Crosshair
+        );
+        let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
+            &mut state0,
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(335.0, 124.0),
+            }),
+            bounds,
+            Cursor::Available(Point::new(334.0, 124.0)),
+        );
+        let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(Point::new(334.0, 124.0)),
+        );
+
+        // Tile 0 zoomed 2x on both X and Y; tile 1 synchronized X only (Y stayed 1.0); tile 2 untouched
+        let z0 = mc.effective_2d_zoom(0).expect("z0");
+        let z1 = mc.effective_2d_zoom(1).expect("z1");
+        let z2 = mc.effective_2d_zoom(2).expect("z2");
+        assert!((z0.0 - 2.0).abs() < 1e-3 && (z0.1 - 2.0).abs() < 1e-3);
+        assert!((z1.0 - 2.0).abs() < 1e-3 && (z1.1 - 1.0).abs() < 1e-6);
+        assert_eq!(z2, (1.0, 1.0));
+        assert!((mc.effective_2d_pan(0).expect("p0").0 - 0.25).abs() < 1e-3);
+        assert!((mc.effective_2d_pan(1).expect("p1").0 - 0.25).abs() < 1e-3);
+        assert_eq!(mc.tile_cache_generation(2), Some(0));
     }
 }

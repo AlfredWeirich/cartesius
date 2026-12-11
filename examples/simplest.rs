@@ -88,7 +88,7 @@ fn sample_trig_chart(title: &str, freq: f32) -> SingleChart {
 /// Creates a 2D chart comparing quadratic (`x^2 + 5`) and cubic (`x^3 + 5`) curves.
 fn sample_poly_chart(title: &str) -> SingleChart {
     let s1 = Series::new(
-        "x^2",
+        "x^2+5",
         SeriesStyle::Line {
             width: 2,
             color: None,
@@ -101,7 +101,7 @@ fn sample_poly_chart(title: &str) -> SingleChart {
     }));
 
     let s2 = Series::new(
-        "x^3",
+        "x^3+5",
         SeriesStyle::Line {
             width: 2,
             color: None,

@@ -1,8 +1,9 @@
 //! A lightweight, cache-friendly multi-chart grid widget built on top of `iced` and `plotters-iced`.
 //!
-//! `cartesius` supports 2D line and scatter/bubble charts (including logarithmic scales),
-//! interactive depth-sorted 3D line and scatter charts (per-tile mouse drag to rotate & wheel to zoom),
-//! GPU-accelerated raw RGB8 images, and configurable light/dark [`ChartTheme`] styling.
+//! `cartesius` supports interactive 2D line and scatter/bubble charts (including logarithmic
+//! scales, hover crosshair with nearest-point tooltips, box zoom, and linked X-axis groups),
+//! interactive depth-sorted 3D line and scatter charts (per-tile mouse drag to rotate, pan, and
+//! wheel zoom), GPU-accelerated raw RGB8 images, and configurable light/dark [`ChartTheme`] styling.
 //!
 //! Each tile owns its own canvas cache (or GPU texture handle for images), so updating a single
 //! live series never forces unrelated static tiles to redraw.
@@ -41,6 +42,7 @@ mod error;
 mod layout;
 mod model;
 mod multi_chart;
+mod overlay_2d;
 mod render_2d;
 mod render_3d;
 mod runner;

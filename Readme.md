@@ -114,6 +114,17 @@ fn view_grid<'a, Message: 'a>(grid: &'a MultiChart) -> Element<'a, Message> {
 
 ---
 
+## Interactive 2D View
+
+Every `SingleChart` tile is also **interactive out of the box** — including inside `run_static` and on logarithmic axes:
+
+- **Pan / move (left-, right-, or middle-click + drag):** Drag inside any 2D chart tile to pan the viewport (`Grab` / `Grabbing` cursor). Logarithmic axes pan smoothly in log10 space without ever crossing zero.
+- **Cursor-centered scroll-wheel zoom:** Scroll to zoom both axes (`0.1×..=100.0×`) around the data point under the cursor. Hold **`Shift`** while scrolling to zoom only the X axis, or **`Alt`** (`Option`) to zoom only the Y axis.
+- **Double-click reset:** Double-click (left button) any 2D chart tile to return to its initial/auto-scaled bounds.
+- **Per-tile isolation & API:** Panning or zooming invalidates only that tile's cache; programmatic helpers `MultiChart::pan_2d`, `MultiChart::zoom_2d`, `MultiChart::effective_2d_pan`, `MultiChart::effective_2d_zoom`, and `MultiChart::reset_2d_view` are also available.
+
+---
+
 ## Interactive 3D View
 
 Every `Chart3D` tile is **interactive out of the box** — including inside `run_static` — with no boilerplate event subscriptions required:

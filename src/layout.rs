@@ -101,9 +101,95 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
     (x_bounds, y_bounds)
 }
 
-/// Resolves final, validated X and Y axis bounds for a 2D chart.
+/// Interactive 2D viewport transform storing normalized pan offsets and per-axis zoom factors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct View2DTransform {
+    /// Horizontal pan offset in fractions of the base X axis span (linear or log10 space).
+    pub pan_x: f64,
+    /// Vertical pan offset in fractions of the base Y axis span (linear or log10 space).
+    pub pan_y: f64,
+    /// Horizontal zoom factor (`> 1.0` zooms in, `< 1.0` zooms out).
+    pub zoom_x: f64,
+    /// Vertical zoom factor (`> 1.0` zooms in, `< 1.0` zooms out).
+    pub zoom_y: f64,
+}
+
+impl Default for View2DTransform {
+    fn default() -> Self {
+        Self {
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom_x: 1.0,
+            zoom_y: 1.0,
+        }
+    }
+}
+
+/// Applies normalized `pan` and `zoom` to a single 2D axis interval, operating linearly for
+/// linear axes and multiplicatively in log10 space for logarithmic axes.
 #[must_use]
-pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> ((f32, f32), (f32, f32)) {
+pub(crate) fn transform_axis_2d(
+    base: AxisBounds,
+    pan: f64,
+    zoom: f64,
+    is_log: bool,
+) -> AxisBounds {
+    let eff_zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let eff_pan = if pan.is_finite() { pan } else { 0.0 };
+
+    if (eff_zoom - 1.0).abs() < 1e-6 && eff_pan.abs() < 1e-9 {
+        return base;
+    }
+
+    if is_log {
+        if base.0 <= 0.0 || base.1 <= 0.0 || !base.0.is_finite() || !base.1.is_finite() {
+            return base;
+        }
+        let u_min = f64::from(base.0).log10();
+        let u_max = f64::from(base.1).log10();
+        let span = u_max - u_min;
+        let center = 0.5 * (u_min + u_max) + eff_pan * span;
+        let half = 0.5 * span / eff_zoom;
+        let lo = 10_f64.powf((center - half).clamp(-37.0, 38.0)) as f32;
+        let hi = 10_f64.powf((center + half).clamp(-37.0, 38.0)) as f32;
+        if lo.is_finite() && hi.is_finite() && lo > 0.0 && lo < hi {
+            (lo, hi)
+        } else {
+            base
+        }
+    } else {
+        let u_min = f64::from(base.0);
+        let u_max = f64::from(base.1);
+        let span = u_max - u_min;
+        let center = 0.5 * (u_min + u_max) + eff_pan * span;
+        let half = 0.5 * span / eff_zoom;
+        let lo = (center - half) as f32;
+        let hi = (center + half) as f32;
+        if lo.is_finite() && hi.is_finite() && lo < hi {
+            (lo, hi)
+        } else {
+            base
+        }
+    }
+}
+
+/// Resolves final, validated X and Y axis bounds for a 2D chart using its base bounds.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> (AxisBounds, AxisBounds) {
+    resolve_2d_bounds_with_view(chart, View2DTransform::default())
+}
+
+/// Resolves final, validated X and Y axis bounds for a 2D chart with an interactive pan/zoom [`View2DTransform`].
+#[must_use]
+pub(crate) fn resolve_2d_bounds_with_view(
+    chart: &SingleChart,
+    view: View2DTransform,
+) -> (AxisBounds, AxisBounds) {
     let (auto_x, auto_y) = bounds_for_chart(chart);
     let default_x = if chart.log_x() {
         (0.1, 10.0)
@@ -124,8 +210,11 @@ pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> ((f32, f32), (f32, f32))
     let ymin = chart.y_min().unwrap_or(auto_ymin);
     let ymax = chart.y_max().unwrap_or(auto_ymax);
 
-    let x_range = sanitize_axis_range(xmin, xmax, chart.log_x(), default_x, "x");
-    let y_range = sanitize_axis_range(ymin, ymax, chart.log_y(), default_y, "y");
+    let base_x = sanitize_axis_range(xmin, xmax, chart.log_x(), default_x, "x");
+    let base_y = sanitize_axis_range(ymin, ymax, chart.log_y(), default_y, "y");
+
+    let x_range = transform_axis_2d(base_x, view.pan_x, view.zoom_x, chart.log_x());
+    let y_range = transform_axis_2d(base_y, view.pan_y, view.zoom_y, chart.log_y());
     (x_range, y_range)
 }
 
@@ -716,5 +805,23 @@ mod tests {
         assert!((segs[0][0].0 - 0.0).abs() < 1e-4);
         assert!((segs[0][1].0 - 10.0).abs() < 1e-4);
         assert_eq!(segs[1], vec![(2.0, 2.0, 2.0), (8.0, 8.0, 8.0)]);
+    }
+
+    #[test]
+    fn transform_axis_2d_handles_linear_and_logarithmic_pan_and_zoom() {
+        // Linear: [0, 100], pan +0.25 -> center 75, zoom 2.0 -> [50, 100]
+        let (lo, hi) = transform_axis_2d((0.0, 100.0), 0.25, 2.0, false);
+        assert!((lo - 50.0).abs() < 1e-4);
+        assert!((hi - 100.0).abs() < 1e-4);
+
+        // Log10: [1.0, 100.0] (log10 in [0, 2], center 1, span 2),
+        // zoom 2.0 centered -> log10 in [0.5, 1.5] => [sqrt(10), 10*sqrt(10)]
+        let (log_lo, log_hi) = transform_axis_2d((1.0, 100.0), 0.0, 2.0, true);
+        assert!((log_lo - 10f32.powf(0.5)).abs() < 1e-4);
+        assert!((log_hi - 10f32.powf(1.5)).abs() < 1e-3);
+
+        // Log10 pan stays strictly positive even when panning far left
+        let (neg_pan_lo, neg_pan_hi) = transform_axis_2d((1.0, 100.0), -2.0, 1.0, true);
+        assert!(neg_pan_lo > 0.0 && neg_pan_lo < neg_pan_hi);
     }
 }

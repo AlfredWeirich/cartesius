@@ -19,13 +19,16 @@ use plotters::prelude::*;
 use plotters_iced::{Chart, ChartWidget, DrawingArea};
 
 use crate::error::CartesiusError;
-use crate::layout::calculate_grid;
+use crate::layout::{View2DTransform, calculate_grid};
 use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
-use crate::render_2d::draw_single_chart;
+use crate::render_2d::{draw_single_chart, plot_margins_2d};
 use crate::render_3d::{Camera3DView, MAX_SAFE_PROJECTION_SCALE, draw_single_chart_3d};
 use crate::theme::ChartTheme;
 
 const MIN_TILE_PX: u32 = 60;
+const MIN_2D_ZOOM: f64 = 0.1;
+const MAX_2D_ZOOM: f64 = 100.0;
+const MAX_2D_PAN: f64 = 50.0;
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.05;
 const MIN_3D_ZOOM: f64 = 0.25;
 const MAX_3D_ZOOM: f64 = 20.0;
@@ -75,13 +78,14 @@ impl Default for Interactive3DDelta {
 }
 
 /// Internal per-tile state owning its [`GridItem`], isolated canvas [`Cache`],
-/// optional GPU image handle, and local 3D interaction delta.
+/// optional GPU image handle, and local 2D/3D interaction transforms.
 struct GridTile {
     item: GridItem,
     cache: Cache,
     redraw_count: Cell<usize>,
     cache_generation: Cell<u64>,
     image_handle: Option<iced_image::Handle>,
+    view_2d: Cell<View2DTransform>,
     camera_delta: Cell<Interactive3DDelta>,
 }
 
@@ -91,6 +95,7 @@ impl fmt::Debug for GridTile {
             .field("item", &self.item)
             .field("redraw_count", &self.redraw_count.get())
             .field("cache_generation", &self.cache_generation.get())
+            .field("view_2d", &self.view_2d.get())
             .field("camera_delta", &self.camera_delta.get())
             .finish_non_exhaustive()
     }
@@ -108,6 +113,7 @@ impl GridTile {
             redraw_count: Cell::new(0),
             cache_generation: Cell::new(0),
             image_handle,
+            view_2d: Cell::new(View2DTransform::default()),
             camera_delta: Cell::new(Interactive3DDelta::default()),
         }
     }
@@ -236,16 +242,118 @@ impl GridTile {
         self.camera_delta.set(Interactive3DDelta::default());
         self.invalidate();
     }
+
+    /// Returns the active normalized 2D pan offset `(pan_x, pan_y)` for a 2D chart tile.
+    fn effective_2d_pan(&self) -> Option<(f64, f64)> {
+        if !matches!(self.item, GridItem::Chart(_)) {
+            return None;
+        }
+        let v = self.view_2d.get();
+        Some((v.pan_x, v.pan_y))
+    }
+
+    /// Returns the active 2D zoom factors `(zoom_x, zoom_y)` for a 2D chart tile.
+    fn effective_2d_zoom(&self) -> Option<(f64, f64)> {
+        if !matches!(self.item, GridItem::Chart(_)) {
+            return None;
+        }
+        let v = self.view_2d.get();
+        Some((v.zoom_x, v.zoom_y))
+    }
+
+    /// Computes the `(plot_x0, plot_y0, plot_w, plot_h)` rectangle for a 2D chart tile inside `bounds`.
+    fn plot_rect_2d(&self, bounds: Rectangle) -> Option<(f32, f32, f32, f32)> {
+        let GridItem::Chart(chart) = &self.item else {
+            return None;
+        };
+        let (left, top, bottom) = plot_margins_2d(chart);
+        let plot_x0 = bounds.x + left as f32;
+        let plot_y0 = bounds.y + top as f32;
+        let plot_w = (bounds.width - left as f32).max(1.0);
+        let plot_h = (bounds.height - top as f32 - bottom as f32).max(1.0);
+        Some((plot_x0, plot_y0, plot_w, plot_h))
+    }
+
+    /// Applies a screen-pixel drag `(dx_px, dy_px)` to a 2D chart tile so data follows the cursor.
+    fn apply_local_2d_screen_pan(&self, dx_px: f64, dy_px: f64, bounds: Rectangle) {
+        if !dx_px.is_finite() || !dy_px.is_finite() {
+            return;
+        }
+        let Some((_, _, plot_w, plot_h)) = self.plot_rect_2d(bounds) else {
+            return;
+        };
+        let v = self.view_2d.get();
+        // Dragging right (+dx) moves the window left (-pan_x); dragging up (-dy) moves the window down (-pan_y).
+        let dpx = (-dx_px / f64::from(plot_w)) / v.zoom_x;
+        let dpy = (dy_px / f64::from(plot_h)) / v.zoom_y;
+        self.apply_local_2d_pan(dpx, dpy);
+    }
+
+    /// Shifts a 2D chart's normalized pan offset by `(dx, dy)` and invalidates its cache.
+    fn apply_local_2d_pan(&self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() || !matches!(self.item, GridItem::Chart(_)) {
+            return;
+        }
+        let mut v = self.view_2d.get();
+        v.pan_x = (v.pan_x + dx).clamp(-MAX_2D_PAN, MAX_2D_PAN);
+        v.pan_y = (v.pan_y + dy).clamp(-MAX_2D_PAN, MAX_2D_PAN);
+        self.view_2d.set(v);
+        self.invalidate();
+    }
+
+    /// Zooms a 2D chart by `(factor_x, factor_y)` around the normalized anchor `(fx, fy) ∈ [0, 1]²`,
+    /// where `fx = 0` is left, `fx = 1` is right, `fy = 0` is bottom, and `fy = 1` is top.
+    fn apply_local_2d_zoom_at(&self, factor_x: f64, factor_y: f64, fx: f64, fy: f64) {
+        if !factor_x.is_finite()
+            || !factor_y.is_finite()
+            || factor_x <= 0.0
+            || factor_y <= 0.0
+            || !matches!(self.item, GridItem::Chart(_))
+        {
+            return;
+        }
+        let mut v = self.view_2d.get();
+        let new_zx = (v.zoom_x * factor_x).clamp(MIN_2D_ZOOM, MAX_2D_ZOOM);
+        let new_zy = (v.zoom_y * factor_y).clamp(MIN_2D_ZOOM, MAX_2D_ZOOM);
+
+        // Keep the data coordinate under (fx, fy) stationary across the zoom change.
+        let fx = fx.clamp(0.0, 1.0);
+        let fy = fy.clamp(0.0, 1.0);
+        v.pan_x = (v.pan_x + (fx - 0.5) * (1.0 / v.zoom_x - 1.0 / new_zx))
+            .clamp(-MAX_2D_PAN, MAX_2D_PAN);
+        v.pan_y = (v.pan_y + (fy - 0.5) * (1.0 / v.zoom_y - 1.0 / new_zy))
+            .clamp(-MAX_2D_PAN, MAX_2D_PAN);
+        v.zoom_x = new_zx;
+        v.zoom_y = new_zy;
+
+        self.view_2d.set(v);
+        self.invalidate();
+    }
+
+    /// Resets any interactive 2D pan and zoom offsets back to the default view.
+    fn reset_2d_interaction(&self) {
+        self.view_2d.set(View2DTransform::default());
+        self.invalidate();
+    }
 }
 
-/// `plotters-iced` [`Chart`] adapter for rendering a single 2D chart tile with its own cache.
+/// Widget-local mouse and keyboard modifier state tracked by `iced` for a 2D tile.
+#[derive(Default)]
+struct Tile2DInteractionState {
+    is_panning: bool,
+    last_cursor: Option<Point>,
+    modifiers: keyboard::Modifiers,
+    last_left_click: Option<(Instant, Point)>,
+}
+
+/// `plotters-iced` [`Chart`] adapter for rendering an interactive 2D chart tile with its own cache.
 struct Tile2DView<'a> {
     tile: &'a GridTile,
     theme: ChartTheme,
 }
 
 impl<Message> Chart<Message> for Tile2DView<'_> {
-    type State = ();
+    type State = Tile2DInteractionState;
 
     fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
 
@@ -273,7 +381,118 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
         }
 
         if let GridItem::Chart(chart) = &self.tile.item {
-            draw_single_chart(chart, &root, &self.theme);
+            draw_single_chart(chart, self.tile.view_2d.get(), &root, &self.theme);
+        }
+    }
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> (Status, Option<Message>) {
+        match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = modifiers;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if cursor.is_over(bounds) =>
+            {
+                let pos = cursor.position();
+                if let Some(click_pos) = pos {
+                    let now = Instant::now();
+                    let is_double_click = state.last_left_click.is_some_and(|(prev_t, prev_p)| {
+                        let dx = click_pos.x - prev_p.x;
+                        let dy = click_pos.y - prev_p.y;
+                        now.duration_since(prev_t) <= DOUBLE_CLICK_MAX_INTERVAL
+                            && (dx * dx + dy * dy) <= DOUBLE_CLICK_MAX_DIST_SQ
+                    });
+                    if is_double_click {
+                        state.last_left_click = None;
+                        state.is_panning = false;
+                        state.last_cursor = None;
+                        self.tile.reset_2d_interaction();
+                        return (Status::Captured, None);
+                    }
+                    state.last_left_click = Some((now, click_pos));
+                }
+
+                state.is_panning = true;
+                state.last_cursor = pos;
+                return (Status::Captured, None);
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Right | mouse::Button::Middle,
+            )) if cursor.is_over(bounds) => {
+                state.is_panning = true;
+                state.last_cursor = cursor.position();
+                return (Status::Captured, None);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
+            )) => {
+                if state.is_panning {
+                    state.is_panning = false;
+                    state.last_cursor = None;
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if state.is_panning {
+                    if let Some(last) = state.last_cursor {
+                        let dx = f64::from(position.x - last.x);
+                        let dy = f64::from(position.y - last.y);
+                        self.tile.apply_local_2d_screen_pan(dx, dy, bounds);
+                    }
+                    state.last_cursor = Some(position);
+                    return (Status::Captured, None);
+                }
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
+                let scroll_y = match delta {
+                    ScrollDelta::Lines { y, .. } => f64::from(y),
+                    ScrollDelta::Pixels { y, .. } => f64::from(y) / 30.0,
+                };
+                let factor = (1.0 + scroll_y * 0.1).clamp(0.5, 1.5);
+                let (factor_x, factor_y) = if state.modifiers.shift() {
+                    (factor, 1.0)
+                } else if state.modifiers.alt() {
+                    (1.0, factor)
+                } else {
+                    (factor, factor)
+                };
+
+                let (fx, fy) = match (cursor.position(), self.tile.plot_rect_2d(bounds)) {
+                    (Some(pos), Some((plot_x0, plot_y0, plot_w, plot_h))) => {
+                        let fx = f64::from((pos.x - plot_x0) / plot_w).clamp(0.0, 1.0);
+                        let fy = f64::from(1.0 - (pos.y - plot_y0) / plot_h).clamp(0.0, 1.0);
+                        (fx, fy)
+                    }
+                    _ => (0.5, 0.5),
+                };
+
+                self.tile.apply_local_2d_zoom_at(factor_x, factor_y, fx, fy);
+                return (Status::Captured, None);
+            }
+            _ => {}
+        }
+
+        (Status::Ignored, None)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Interaction {
+        if state.is_panning {
+            Interaction::Grabbing
+        } else if cursor.is_over(bounds) {
+            Interaction::Grab
+        } else {
+            Interaction::Idle
         }
     }
 }
@@ -594,6 +813,18 @@ impl MultiChart {
         }
     }
 
+    /// Returns the active normalized 2D pan offset `(pan_x, pan_y)` for the 2D chart tile at `idx`.
+    #[must_use]
+    pub fn effective_2d_pan(&self, idx: usize) -> Option<(f64, f64)> {
+        self.tiles.get(idx).and_then(GridTile::effective_2d_pan)
+    }
+
+    /// Returns the active 2D zoom factors `(zoom_x, zoom_y)` for the 2D chart tile at `idx`.
+    #[must_use]
+    pub fn effective_2d_zoom(&self, idx: usize) -> Option<(f64, f64)> {
+        self.tiles.get(idx).and_then(GridTile::effective_2d_zoom)
+    }
+
     /// Returns a read-only reference to a 3D chart at `idx`, if present and of kind `Chart3D`.
     #[must_use]
     pub fn chart3d(&self, idx: usize) -> Option<&Chart3D> {
@@ -906,6 +1137,81 @@ impl MultiChart {
         img.set_pixels(new_pixels)?;
         tile.refresh_image_handle();
         tile.invalidate();
+        Ok(())
+    }
+
+    /// Shifts the visible 2D viewport of tile `idx` by normalized fractions `(delta_x, delta_y)`
+    /// of its base axis spans and invalidates only that tile's cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn pan_2d(
+        &mut self,
+        idx: usize,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        if !matches!(tile.item, GridItem::Chart(_)) {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart",
+            });
+        }
+        tile.apply_local_2d_pan(delta_x, delta_y);
+        Ok(())
+    }
+
+    /// Zooms the 2D chart tile at `idx` around its center by `(factor_x, factor_y)` and
+    /// invalidates only that tile's cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn zoom_2d(
+        &mut self,
+        idx: usize,
+        factor_x: f64,
+        factor_y: f64,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        if !matches!(tile.item, GridItem::Chart(_)) {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart",
+            });
+        }
+        tile.apply_local_2d_zoom_at(factor_x, factor_y, 0.5, 0.5);
+        Ok(())
+    }
+
+    /// Resets any local mouse pan/zoom offset on the 2D chart tile at `idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`] or [`CartesiusError::WrongItemKind`].
+    pub fn reset_2d_view(&mut self, idx: usize) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        if !matches!(tile.item, GridItem::Chart(_)) {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Chart",
+            });
+        }
+        tile.reset_2d_interaction();
         Ok(())
     }
 
@@ -1372,7 +1678,11 @@ mod tests {
                 tile: &mc.tiles[0],
                 theme: mc.theme,
             };
-            <Tile2DView<'_> as Chart<()>>::draw_chart(&view, &(), root);
+            <Tile2DView<'_> as Chart<()>>::draw_chart(
+                &view,
+                &Tile2DInteractionState::default(),
+                root,
+            );
         }
         assert_eq!(mc.tile_redraw_count(0), Some(1));
         assert_eq!(mc.tile_redraw_count(1), Some(0));
@@ -1534,5 +1844,109 @@ mod tests {
         assert!(mc.pan_3d(0, 0.25, -0.5, 0.1).is_ok());
         assert_eq!(mc.effective_3d_pan(0), Some((0.25, -0.5, 0.1)));
         assert_eq!(mc.effective_3d_pan(1), Some((0.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn local_2d_pan_zoom_and_double_click_reset_are_isolated_per_tile() {
+        let mut mc = MultiChart::new(vec![
+            SingleChart::new("2D Left").into(),
+            SingleChart::new("2D Right").into(),
+        ]);
+
+        let view0 = Tile2DView {
+            tile: &mc.tiles[0],
+            theme: mc.theme,
+        };
+        let mut state0 = Tile2DInteractionState::default();
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 335.0, // left margin 35 -> plot_w = 300
+            height: 249.0, // top 24 + bottom 25 -> plot_h = 200
+        };
+        let start = Point::new(185.0, 124.0);
+        // Drag right (+60px) and up (-40px): data follows cursor => window shifts -X and -Y.
+        let moved = Point::new(245.0, 84.0);
+
+        let (status, _) = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            <Tile2DView<'_> as Chart<()>>::mouse_interaction(
+                &view0,
+                &state0,
+                bounds,
+                Cursor::Available(start)
+            ),
+            Interaction::Grabbing
+        );
+
+        let _ = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+            bounds,
+            Cursor::Available(moved),
+        );
+        let _ = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(moved),
+        );
+
+        let pan0 = mc.effective_2d_pan(0).expect("pan0");
+        assert!((pan0.0 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
+        assert!((pan0.1 - (-0.2)).abs() < 1e-4, "expected -0.2, got {pan0:?}");
+        assert_eq!(mc.effective_2d_pan(1), Some((0.0, 0.0)));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+
+        // Reset via double-click, then verify cursor-centered zoom keeps right edge fixed
+        let _ = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(start),
+        );
+        assert_eq!(mc.effective_2d_pan(0), Some((0.0, 0.0)));
+
+        // Shift + wheel zooms only X axis (anchor near right edge, strictly inside bounds)
+        let right_edge = Cursor::Available(Point::new(334.0, 124.0));
+        let _ = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+            bounds,
+            right_edge,
+        );
+        let _ = <Tile2DView<'_> as Chart<()>>::update(
+            &view0,
+            &mut state0,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
+            }),
+            bounds,
+            right_edge,
+        );
+        let zoom0 = mc.effective_2d_zoom(0).expect("zoom0");
+        assert!(zoom0.0 > 1.1);
+        assert!((zoom0.1 - 1.0).abs() < 1e-6);
+        // Right-edge anchor (fx=1.0) shifts pan_x positively so the right edge stays pinned
+        assert!(mc.effective_2d_pan(0).expect("pan0").0 > 0.0);
+
+        // Programmatic API works and isolates sibling tile
+        assert!(mc.reset_2d_view(0).is_ok());
+        assert!(mc.pan_2d(0, 0.3, -0.1).is_ok());
+        assert!(mc.zoom_2d(0, 2.0, 4.0).is_ok());
+        assert_eq!(mc.effective_2d_pan(0), Some((0.3, -0.1)));
+        assert_eq!(mc.effective_2d_zoom(0), Some((2.0, 4.0)));
+        assert_eq!(mc.effective_2d_zoom(1), Some((1.0, 1.0)));
     }
 }

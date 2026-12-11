@@ -3,9 +3,20 @@
 use plotters::coord::Shift;
 use plotters::prelude::*;
 
-use crate::layout::{default_log_keys_f32, resolve_2d_bounds, split_and_clip_polyline};
+use crate::layout::{
+    View2DTransform, default_log_keys_f32, resolve_2d_bounds_with_view, split_and_clip_polyline,
+};
 use crate::model::{Series, SeriesStyle, SingleChart};
 use crate::theme::ChartTheme;
+
+/// Returns the `(left, top, bottom)` label/caption pixel margins reserved around a 2D plot area.
+#[must_use]
+pub(crate) fn plot_margins_2d(chart: &SingleChart) -> (u32, u32, u32) {
+    let left = if chart.y_axis_label.is_some() { 45 } else { 35 };
+    let top = if chart.title.is_empty() { 0 } else { 24 };
+    let bottom = if chart.x_axis_label.is_some() { 45 } else { 25 };
+    (left, top, bottom)
+}
 
 /// Dispatches `ChartBuilder::build_cartesian_2d` across all four linear/logarithmic axis
 /// combinations without duplicating rendering code, logging a warning instead of panicking
@@ -63,9 +74,11 @@ macro_rules! with_chart_ctx {
     }};
 }
 
-/// Renders a single 2D chart into `area` using `theme` without panicking on backend or bounds errors.
+/// Renders a single 2D chart into `area` using `view` and `theme` without panicking on backend
+/// or bounds errors.
 pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     single_chart: &SingleChart,
+    view: View2DTransform,
     area: &DrawingArea<DB, Shift>,
     theme: &ChartTheme,
 ) {
@@ -75,7 +88,7 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
         tracing::warn!(?err, "failed to fill 2D chart background");
     }
 
-    let ((xmin, xmax), (ymin, ymax)) = resolve_2d_bounds(single_chart);
+    let ((xmin, xmax), (ymin, ymax)) = resolve_2d_bounds_with_view(single_chart, view);
     let fg = theme.foreground_rgb();
 
     let mut cb = ChartBuilder::on(area);
@@ -83,16 +96,7 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
         cb.caption(&single_chart.title, ("sans-serif", 18).into_font().color(&fg));
     }
 
-    let x_margin = if single_chart.x_axis_label.is_some() {
-        45
-    } else {
-        25
-    };
-    let y_margin = if single_chart.y_axis_label.is_some() {
-        45
-    } else {
-        35
-    };
+    let (y_margin, _, x_margin) = plot_margins_2d(single_chart);
 
     let has_legend = single_chart.series.iter().any(|s| !s.label.is_empty());
 

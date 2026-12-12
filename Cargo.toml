@@ -1,13 +1,12 @@
 [package]
 name = "cartesius"
-version = "0.2.6"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.85"
 
-description = "A plotting library for Rust, providing a simple grid layout for various 2D and interactive 3D charts."
-readme = "README.md"
+description = "Powerful scientific, interactive 2D and 3D graphics library on top of iced"
 repository = "https://github.com/AlfredWeirich/tiny_plot_lib"
-keywords = ["plot", "chart", "2d", "3d", "grid"]
+keywords = ["plot", "chart", "2d", "3d", "grid", "scientific", "interactive"]
 categories = ["graphics", "visualization"]
 license = "MIT OR Apache-2.0"
 exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]

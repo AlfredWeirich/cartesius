@@ -1,9 +1,9 @@
 # cartesius
 
-A lightweight, cache-friendly **multi-chart grid widget** for Rust built on top of
+A powerful, cache-friendly **multi-chart grid widget** for Rust built on top of
 [`iced`](https://github.com/iced-rs/iced) (`0.13.1`) and [`plotters-iced`](https://github.com/plotters-rs/plotters-iced).
 
-`cartesius` arranges 2D charts, interactive depth-sorted 3D charts, and GPU-accelerated RGB8 images
+`cartesius` arranges interactive 2D charts, interactive depth-sorted 3D charts, and GPU-accelerated RGB8 images
 in an automatic near-square grid that embeds directly into any `iced` view.
 
 ---

@@ -55,8 +55,10 @@
 //!   error-bar-aware bounds resolution, 2D/3D polyline clipping, and nearest-point snapping.
 //! - **Rendering (`render_2d`, `render_3d`, `overlay_2d`):** Plotters-backed 2D/3D chart drawing,
 //!   clipped vertical error bars, and the lightweight `iced` canvas hover/box-zoom overlay.
-//! - **Widget & runner (`multi_chart`, `runner`):** [`MultiChart`] per-tile cache management,
-//!   reactive 2D/3D canvas interaction overlays, and the [`run_static`] standalone window helper.
+//! - **Widget, runner & export (`multi_chart`, `runner`, `session`, `html`):** [`MultiChart`]
+//!   per-tile cache management, reactive 2D/3D canvas interaction overlays, the [`run_static`]
+//!   standalone window helper, the [`run_session`] non-modal multi-window runner, and
+//!   self-contained HTML/SVG browser export.
 //!
 //! # Examples
 //!
@@ -141,6 +143,72 @@
 //!     run_static("Cartesius 3D", MultiChart::new(vec![GridItem::from(chart)]))
 //! }
 //! ```
+//!
+//! ## 4. Non-Blocking Interactive Browser Export
+//!
+//! ```no_run
+//! use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let series = Series::new(
+//!         "Measured (±1σ)",
+//!         SeriesStyle::Scatter {
+//!             radius: 3,
+//!             filled: true,
+//!             color: Some([30, 136, 229]),
+//!         },
+//!     )
+//!     .with_points([
+//!         PointData::new(0.0, 100.0).with_y_err(10.0),
+//!         PointData::new(1.0, 62.0).with_y_err(8.0),
+//!     ]);
+//!
+//!     let grid = MultiChart::new(vec![GridItem::from(
+//!         SingleChart::new("Decay Report").add_series(series),
+//!     )]);
+//!
+//!     // Opens a self-contained interactive HTML5/SVG report in the default browser without blocking:
+//!     let _path = grid.show_in_browser("Decay Report")?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## 5. Non-Modal Multi-Window Native Session
+//!
+//! ```no_run
+//! use cartesius::{GridItem, MultiChart, PointData, SingleChart, run_session};
+//!
+//! fn main() -> iced::Result {
+//!     run_session(|session| {
+//!         let win = session
+//!             .show(
+//!                 "Live Fit",
+//!                 MultiChart::new(vec![GridItem::from(SingleChart::new("Live Fit"))]),
+//!             )
+//!             .expect("session active");
+//!
+//!         let _ = session.update(win, |grid| {
+//!             let _ = grid.push_to_series(0, 0, PointData::new(1.0, 42.0));
+//!         });
+//!     })
+//! }
+//! ```
+//!
+//! ## Runnable Repository Examples
+//!
+//! All 9 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
+//!
+//! | Command | Highlights |
+//! | :--- | :--- |
+//! | `cargo run --example simplest` | 6-tile static grid via [`run_static`]: log-log smoothing spline, trig curves, RGB8 gradient image, polynomials, and per-point bubble scatter. |
+//! | `cargo run --example hybrid` | Live `iced` dashboard demonstrating per-tile caching (100 ms random-walk & noise image alongside cached static tiles). |
+//! | `cargo run --example scatter` | Live 2D bubble scatter, random walk, and grayscale noise image updating at 100 ms with cached static siblings. |
+//! | `cargo run --example scatter_3d` | Mixed 2D sine wave, interactive depth-sorted 3D helix scatter plot, and RGB8 gradient image via [`run_static`]. |
+//! | `cargo run --example scatter3d_rotate` | Side-by-side interactive 3D helix scatter and 3D Lissajous curve with independent per-tile rotate/pan/zoom and theme switching. |
+//! | `cargo run --example error_bars` | 2×2 scientific error-bar showcase (`±σ`) across linear, semi-log Y, scatter, line, and linked-X residual charts. |
+//! | `cargo run --example inspect_2d` | Interactive 2D inspection with hover crosshairs, nearest-point tooltips, box zoom, synchronized X-axis groups, and log-log axes. |
+//! | `cargo run --example browser_export` | Non-blocking self-contained HTML5/SVG dashboard export via [`MultiChart::show_in_browser`] (2D linked charts, 3D helix, RGB8 image). |
+//! | `cargo run --example nonmodal_session` | Multiple independent non-modal native `iced` plot windows opened and streamed live from a worker thread via [`run_session`]. |
 
 #![warn(missing_docs)]
 

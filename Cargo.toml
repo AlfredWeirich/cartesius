@@ -1,8 +1,8 @@
 [package]
 name = "cartesius"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 
 description = "Powerful scientific, interactive 2D and 3D graphics library on top of iced"
 repository = "https://github.com/AlfredWeirich/tiny_plot_lib"
@@ -13,13 +13,13 @@ exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]
 
 [dependencies]
 bytes = "1"
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs"] }
 plotters = "0.3.7"
-plotters-iced = "0.11.0"
+plotters-iced2 = "0.14"
 thiserror = "2.0"
 tracing = "0.1"
 
 [dev-dependencies]
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs", "tokio"] }
 rand = "0.10"
 spline-approx = "0.3"

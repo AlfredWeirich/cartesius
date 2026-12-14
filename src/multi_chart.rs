@@ -7,16 +7,17 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(test)]
 use iced::event::Status;
 use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
-use iced::widget::canvas::{self, Cache, Event, Frame, Geometry};
+use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry};
 use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, text};
 use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
 use plotters::coord::Shift;
 use plotters::coord::ranged3d::ProjectionMatrixBuilder;
 use plotters::prelude::*;
-use plotters_iced::{Chart, ChartWidget, DrawingArea};
+use plotters_iced2::{Chart, ChartWidget, DrawingArea};
 
 use crate::error::CartesiusError;
 use crate::layout::{
@@ -47,7 +48,7 @@ const DOUBLE_CLICK_MAX_DIST_SQ: f32 = 36.0;
 pub(crate) fn rgb8_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
     let pixel_count = rgb.len() / 3;
     let mut out = BytesMut::with_capacity(pixel_count * 4);
-    for chunk in rgb.chunks_exact(3) {
+    for chunk in rgb.as_chunks::<3>().0 {
         out.put_u8(chunk[0]);
         out.put_u8(chunk[1]);
         out.put_u8(chunk[2]);
@@ -480,10 +481,10 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
 
     fn draw<R, F>(&self, renderer: &R, size: iced::Size, f: F) -> iced::widget::canvas::Geometry
     where
-        R: plotters_iced::Renderer,
+        R: plotters_iced2::Renderer,
         F: Fn(&mut iced::widget::canvas::Frame),
     {
-        plotters_iced::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
     }
 
     fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
@@ -553,15 +554,15 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
     fn update(
         &self,
         state: &mut Self::State,
-        event: Event,
+        event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
-    ) -> (Status, Option<Message>) {
+    ) -> Option<Action<Message>> {
         let tile = self.tile();
 
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                state.modifiers = modifiers;
+                state.modifiers = *modifiers;
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if cursor.is_over(bounds) =>
@@ -576,7 +577,7 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                         current: local,
                     });
                     state.last_cursor = pos;
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
 
                 if let Some(click_pos) = pos {
@@ -593,21 +594,21 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                         state.last_cursor = None;
                         tile.reset_2d_interaction();
                         sync_linked_x_tiles(self.tiles, self.tile_idx);
-                        return (Status::Captured, None);
+                        return Some(Action::request_redraw().and_capture());
                     }
                     state.last_left_click = Some((now, click_pos));
                 }
 
                 state.drag_mode = Some(DragMode2D::Pan);
                 state.last_cursor = pos;
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             Event::Mouse(mouse::Event::ButtonPressed(
                 mouse::Button::Right | mouse::Button::Middle,
             )) if cursor.is_over(bounds) => {
                 state.drag_mode = Some(DragMode2D::Pan);
                 state.last_cursor = cursor.position();
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             Event::Mouse(mouse::Event::ButtonReleased(
                 mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
@@ -619,7 +620,7 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                     {
                         sync_linked_x_tiles(self.tiles, self.tile_idx);
                     }
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
@@ -627,10 +628,11 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                     state.was_local_hovered = false;
                     tile.hover_2d.set(None);
                     sync_linked_x_hover(self.tiles, self.tile_idx, None);
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let position = *position;
                 if let Some(mode) = &mut state.drag_mode {
                     match mode {
                         DragMode2D::Pan => {
@@ -641,12 +643,12 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                                 sync_linked_x_tiles(self.tiles, self.tile_idx);
                             }
                             state.last_cursor = Some(position);
-                            return (Status::Captured, None);
+                            return Some(Action::request_redraw().and_capture());
                         }
                         DragMode2D::BoxZoom { current, .. } => {
                             *current = Point::new(position.x - bounds.x, position.y - bounds.y);
                             state.last_cursor = Some(position);
-                            return (Status::Captured, None);
+                            return Some(Action::request_redraw().and_capture());
                         }
                     }
                 }
@@ -675,18 +677,18 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                         };
                         sync_linked_x_hover(self.tiles, self.tile_idx, linked_x);
                         if chart.crosshair() {
-                            return (Status::Captured, None);
+                            return Some(Action::request_redraw().and_capture());
                         }
                     }
                 } else if state.was_local_hovered {
                     state.was_local_hovered = false;
                     tile.hover_2d.set(None);
                     sync_linked_x_hover(self.tiles, self.tile_idx, None);
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
-                let scroll_y = match delta {
+                let scroll_y = match *delta {
                     ScrollDelta::Lines { y, .. } => f64::from(y),
                     ScrollDelta::Pixels { y, .. } => f64::from(y) / 30.0,
                 };
@@ -712,12 +714,12 @@ impl<Message> canvas::Program<Message> for Tile2DOverlay<'_> {
                 if (factor_x - 1.0).abs() > f64::EPSILON {
                     sync_linked_x_tiles(self.tiles, self.tile_idx);
                 }
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             _ => {}
         }
 
-        (Status::Ignored, None)
+        None
     }
 
     fn draw(
@@ -796,23 +798,26 @@ struct Tile3DInteractionState {
     last_left_click: Option<(Instant, Point)>,
 }
 
-/// `plotters-iced` [`Chart`] adapter for rendering an interactive 3D chart tile with its own cache.
+/// `plotters-iced2` [`Chart`] adapter for rendering a cached 3D chart tile.
+///
+/// Interactive mouse/keyboard camera control is handled by [`Tile3DOverlay`] layered above this
+/// widget so events are captured and trigger immediate redraws under `iced 0.14`'s reactive model.
 struct Tile3DView<'a> {
     tile: &'a GridTile,
     theme: ChartTheme,
 }
 
 impl<Message> Chart<Message> for Tile3DView<'_> {
-    type State = Tile3DInteractionState;
+    type State = ();
 
     fn build_chart<DB: DrawingBackend>(&self, _state: &Self::State, _builder: ChartBuilder<DB>) {}
 
     fn draw<R, F>(&self, renderer: &R, size: iced::Size, f: F) -> iced::widget::canvas::Geometry
     where
-        R: plotters_iced::Renderer,
+        R: plotters_iced2::Renderer,
         F: Fn(&mut iced::widget::canvas::Frame),
     {
-        plotters_iced::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
     }
 
     fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
@@ -836,17 +841,27 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
             draw_single_chart_3d(chart, camera, &root, &self.theme);
         }
     }
+}
+
+/// Transparent `iced::widget::canvas::Program` layered over [`Tile3DView`] to handle local 3D
+/// rotation, pan, zoom, and double-click reset with reactive redraw requests.
+struct Tile3DOverlay<'a> {
+    tile: &'a GridTile,
+}
+
+impl<Message> canvas::Program<Message> for Tile3DOverlay<'_> {
+    type State = Tile3DInteractionState;
 
     fn update(
         &self,
         state: &mut Self::State,
-        event: Event,
+        event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
-    ) -> (Status, Option<Message>) {
+    ) -> Option<Action<Message>> {
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
-                state.modifiers = modifiers;
+                state.modifiers = *modifiers;
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if cursor.is_over(bounds) =>
@@ -867,7 +882,7 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
                         state.drag_mode = None;
                         state.last_cursor = None;
                         self.tile.reset_3d_interaction();
-                        return (Status::Captured, None);
+                        return Some(Action::request_redraw().and_capture());
                     }
                     state.last_left_click = Some((now, click_pos));
                 } else {
@@ -880,14 +895,14 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
                     DragMode::Rotate
                 });
                 state.last_cursor = pos;
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             Event::Mouse(mouse::Event::ButtonPressed(
                 mouse::Button::Right | mouse::Button::Middle,
             )) if cursor.is_over(bounds) => {
                 state.drag_mode = Some(DragMode::Pan);
                 state.last_cursor = cursor.position();
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             Event::Mouse(mouse::Event::ButtonReleased(
                 mouse::Button::Left | mouse::Button::Right | mouse::Button::Middle,
@@ -895,10 +910,11 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
                 if state.drag_mode.is_some() {
                     state.drag_mode = None;
                     state.last_cursor = None;
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let position = *position;
                 if let Some(mode) = state.drag_mode {
                     if let Some(last) = state.last_cursor {
                         let dx = f64::from(position.x - last.x);
@@ -916,22 +932,33 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
                         }
                     }
                     state.last_cursor = Some(position);
-                    return (Status::Captured, None);
+                    return Some(Action::request_redraw().and_capture());
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
-                let scroll_y = match delta {
+                let scroll_y = match *delta {
                     ScrollDelta::Lines { y, .. } => f64::from(y),
                     ScrollDelta::Pixels { y, .. } => f64::from(y) / 30.0,
                 };
                 let factor = (1.0 + scroll_y * 0.1).clamp(0.5, 1.5);
                 self.tile.apply_local_3d_zoom(factor);
-                return (Status::Captured, None);
+                return Some(Action::request_redraw().and_capture());
             }
             _ => {}
         }
 
-        (Status::Ignored, None)
+        None
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        _renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        _bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        Vec::new()
     }
 
     fn mouse_interaction(
@@ -1636,7 +1663,7 @@ impl MultiChart {
     {
         let n = self.tiles.len();
         if n == 0 {
-            return Space::new(Length::Fill, Length::Fill).into();
+            return Space::new().width(Length::Fill).height(Length::Fill).into();
         }
 
         let (rows, cols) = calculate_grid(n);
@@ -1656,7 +1683,7 @@ impl MultiChart {
                 if self.tiles.get(idx).is_some() {
                     row = row.push(self.tile_element(idx));
                 } else {
-                    row = row.push(Space::new(Length::Fill, Length::Fill));
+                    row = row.push(Space::new().width(Length::Fill).height(Length::Fill));
                 }
             }
             grid = grid.push(row);
@@ -1693,13 +1720,27 @@ impl MultiChart {
                     .height(Length::Fill)
                     .into()
             }
-            GridItem::Chart3D(_) => ChartWidget::new(Tile3DView {
-                tile,
-                theme: self.theme,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+            GridItem::Chart3D(_) => {
+                let base_chart: Element<'a, Message> = ChartWidget::new(Tile3DView {
+                    tile,
+                    theme: self.theme,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+
+                let overlay: Element<'a, Message> = canvas::Canvas::new(Tile3DOverlay { tile })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into();
+
+                Stack::new()
+                    .push(base_chart)
+                    .push(overlay)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            }
             GridItem::Image(img) => {
                 let mut col = Column::new()
                     .spacing(4)
@@ -1842,10 +1883,7 @@ mod tests {
     fn local_3d_mouse_interaction_is_isolated_per_tile() {
         let mc = MultiChart::new(vec![Chart3D::new("Left 3D").into(), Chart3D::new("Right 3D").into()]);
 
-        let view0 = Tile3DView {
-            tile: &mc.tiles[0],
-            theme: mc.theme,
-        };
+        let overlay0 = Tile3DOverlay { tile: &mc.tiles[0] };
         let mut state0 = Tile3DInteractionState::default();
         let bounds = Rectangle {
             x: 0.0,
@@ -1857,52 +1895,57 @@ mod tests {
         let inside_moved = Point::new(150.0, 130.0);
 
         // Press inside tile 0
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
             inside_start,
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
         assert_eq!(
-            <Tile3DView<'_> as Chart<()>>::mouse_interaction(&view0, &state0, bounds, inside_start),
+            <Tile3DOverlay<'_> as canvas::Program<()>>::mouse_interaction(
+                &overlay0,
+                &state0,
+                bounds,
+                inside_start
+            ),
             Interaction::Grabbing
         );
 
         // Drag inside tile 0
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::CursorMoved {
+            &Event::Mouse(mouse::Event::CursorMoved {
                 position: inside_moved,
             }),
             bounds,
             Cursor::Available(inside_moved),
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
 
         // Scroll zoom inside tile 0
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::WheelScrolled {
+            &Event::Mouse(mouse::Event::WheelScrolled {
                 delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
             }),
             bounds,
             Cursor::Available(inside_moved),
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
 
         // Release
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             bounds,
             Cursor::Available(inside_moved),
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
 
         // Tile 0 moved & zoomed; tile 1 stayed untouched!
         let cam0 = mc.effective_3d_camera(0).expect("cam0");
@@ -2020,11 +2063,7 @@ mod tests {
                 tile: &mc.tiles[1],
                 theme: mc.theme,
             };
-            <Tile3DView<'_> as Chart<()>>::draw_chart(
-                &view,
-                &Tile3DInteractionState::default(),
-                root,
-            );
+            <Tile3DView<'_> as Chart<()>>::draw_chart(&view, &(), root);
         }
         assert_eq!(mc.tile_redraw_count(0), Some(1));
         assert_eq!(mc.tile_redraw_count(1), Some(1));
@@ -2038,11 +2077,7 @@ mod tests {
                 tile: &mc.tiles[1],
                 theme: mc.theme,
             };
-            <Tile3DView<'_> as Chart<()>>::draw_chart(
-                &view,
-                &Tile3DInteractionState::default(),
-                root,
-            );
+            <Tile3DView<'_> as Chart<()>>::draw_chart(&view, &(), root);
         }
         assert_eq!(mc.tile_redraw_count(1), Some(2));
     }
@@ -2054,10 +2089,7 @@ mod tests {
         let c1 = Chart3D::new("Sibling").view_orientation(0.5, 0.5);
         let mut mc = MultiChart::new(vec![c0.into(), c1.into()]);
 
-        let view0 = Tile3DView {
-            tile: &mc.tiles[0],
-            theme: mc.theme,
-        };
+        let overlay0 = Tile3DOverlay { tile: &mc.tiles[0] };
         let mut state0 = Tile3DInteractionState::default();
         let bounds = Rectangle {
             x: 0.0,
@@ -2069,17 +2101,17 @@ mod tests {
         // Drag right (+40) and up (-40): data follows cursor => window shifts -X and -Y.
         let moved = Point::new(190.0, 110.0);
 
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
             bounds,
             Cursor::Available(start),
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
         assert_eq!(
-            <Tile3DView<'_> as Chart<()>>::mouse_interaction(
-                &view0,
+            <Tile3DOverlay<'_> as canvas::Program<()>>::mouse_interaction(
+                &overlay0,
                 &state0,
                 bounds,
                 Cursor::Available(start)
@@ -2087,19 +2119,19 @@ mod tests {
             Interaction::Move
         );
 
-        let (status, _) = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let action = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+            &Event::Mouse(mouse::Event::CursorMoved { position: moved }),
             bounds,
             Cursor::Available(moved),
         );
-        assert_eq!(status, Status::Captured);
+        assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
 
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
             bounds,
             Cursor::Available(moved),
         );
@@ -2111,55 +2143,55 @@ mod tests {
         assert_eq!(mc.effective_3d_pan(1), Some((0.0, 0.0, 0.0)));
 
         // Shift + left click also enters pan mode
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
             bounds,
             Cursor::Available(start),
         );
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
             Cursor::Available(start),
         );
         assert_eq!(state0.drag_mode, Some(DragMode::Pan));
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             bounds,
             Cursor::Available(start),
         );
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty())),
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty())),
             bounds,
             Cursor::Available(start),
         );
 
         // Double left-click resets pan, zoom, and rotation
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
             Cursor::Available(start),
         );
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             bounds,
             Cursor::Available(start),
         );
-        let _ = <Tile3DView<'_> as Chart<()>>::update(
-            &view0,
+        let _ = <Tile3DOverlay<'_> as canvas::Program<()>>::update(
+            &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
             Cursor::Available(start),
         );
@@ -2196,14 +2228,14 @@ mod tests {
             };
             let mut state0 = Tile2DOverlayState::default();
 
-            let (status, _) = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
+            let action = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 bounds,
                 Cursor::Available(start),
             );
-            assert_eq!(status, Status::Captured);
+            assert_eq!(action.expect("captured").into_inner().2, Status::Captured);
             assert_eq!(
                 <Tile2DOverlay<'_> as canvas::Program<()>>::mouse_interaction(
                     &overlay0,
@@ -2217,14 +2249,14 @@ mod tests {
             let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Mouse(mouse::Event::CursorMoved { position: moved }),
+                &Event::Mouse(mouse::Event::CursorMoved { position: moved }),
                 bounds,
                 Cursor::Available(moved),
             );
             let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
                 bounds,
                 Cursor::Available(moved),
             );
@@ -2239,7 +2271,7 @@ mod tests {
             let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
                 bounds,
                 Cursor::Available(start),
             );
@@ -2250,14 +2282,14 @@ mod tests {
             let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
+                &Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT)),
                 bounds,
                 right_edge,
             );
             let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
                 &overlay0,
                 &mut state0,
-                Event::Mouse(mouse::Event::WheelScrolled {
+                &Event::Mouse(mouse::Event::WheelScrolled {
                     delta: ScrollDelta::Lines { x: 0.0, y: 2.0 },
                 }),
                 bounds,
@@ -2325,7 +2357,7 @@ mod tests {
         let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
             &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::CursorMoved { position: hover_pt }),
+            &Event::Mouse(mouse::Event::CursorMoved { position: hover_pt }),
             bounds,
             Cursor::Available(hover_pt),
         );
@@ -2343,14 +2375,14 @@ mod tests {
         let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
             &overlay0,
             &mut state0,
-            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::COMMAND)),
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::COMMAND)),
             bounds,
             Cursor::Available(Point::new(185.0, 24.0)),
         );
         let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
             &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             bounds,
             Cursor::Available(Point::new(185.0, 24.0)),
         );
@@ -2366,7 +2398,7 @@ mod tests {
         let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
             &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::CursorMoved {
+            &Event::Mouse(mouse::Event::CursorMoved {
                 position: Point::new(335.0, 124.0),
             }),
             bounds,
@@ -2375,7 +2407,7 @@ mod tests {
         let _ = <Tile2DOverlay<'_> as canvas::Program<()>>::update(
             &overlay0,
             &mut state0,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             bounds,
             Cursor::Available(Point::new(334.0, 124.0)),
         );

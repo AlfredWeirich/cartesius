@@ -55,7 +55,18 @@ pub fn run_static(title: impl Into<String>, m_chart: MultiChart) -> iced::Result
     }
 
     let title = title.into();
-    iced::application(SimpleIcedApp::title, SimpleIcedApp::update, SimpleIcedApp::view)
-        .antialiasing(true)
-        .run_with(move || (SimpleIcedApp::new(title, m_chart), iced::Task::none()))
+    let initial_chart = std::cell::Cell::new(Some(m_chart));
+    iced::application(
+        move || {
+            let chart = initial_chart
+                .take()
+                .unwrap_or_else(|| MultiChart::new(Vec::new()));
+            SimpleIcedApp::new(title.clone(), chart)
+        },
+        SimpleIcedApp::update,
+        SimpleIcedApp::view,
+    )
+    .title(SimpleIcedApp::title)
+    .antialiasing(true)
+    .run()
 }

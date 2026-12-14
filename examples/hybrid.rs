@@ -21,25 +21,13 @@ use rand::RngExt;
 
 /// Launches the hybrid charts-and-images live demo window.
 fn main() -> iced::Result {
-    let items = vec![
-        GridItem::Chart(make_random_walk("Dynamic Walk", 0.0)),
-        GridItem::Image(make_gradient_image(200, 200)),
-        GridItem::Image(make_noise_image(100, 100)),
-        GridItem::Chart(sample_trig_chart("Static Trig", 2.0)),
-    ];
-
-    let app = HybridApp::new(MultiChart::new(items));
-
-    iced::application(
-        "Charts & Images Hybrid",
-        HybridApp::update,
-        HybridApp::view,
-    )
-    .subscription(|_| {
-        time::every(time::Duration::from_millis(100)).map(|_| HybridMessage::Tick)
-    })
-    .antialiasing(true)
-    .run_with(|| (app, iced::Task::none()))
+    iced::application(HybridApp::new, HybridApp::update, HybridApp::view)
+        .title("Charts & Images Hybrid")
+        .subscription(|_| {
+            time::every(time::Duration::from_millis(100)).map(|_| HybridMessage::Tick)
+        })
+        .antialiasing(true)
+        .run()
 }
 
 /// Application state owning the [`MultiChart`] grid.
@@ -48,9 +36,17 @@ struct HybridApp {
 }
 
 impl HybridApp {
-    /// Creates a new application state wrapping the provided [`MultiChart`].
-    fn new(multi_chart: MultiChart) -> Self {
-        Self { multi_chart }
+    /// Creates a new application state with the initial hybrid [`MultiChart`] grid.
+    fn new() -> Self {
+        let items = vec![
+            GridItem::Chart(make_random_walk("Dynamic Walk", 0.0)),
+            GridItem::Image(make_gradient_image(200, 200)),
+            GridItem::Image(make_noise_image(100, 100)),
+            GridItem::Chart(sample_trig_chart("Static Trig", 2.0)),
+        ];
+        Self {
+            multi_chart: MultiChart::new(items),
+        }
     }
 
     /// Handles periodic timer ticks by pushing a new random-walk point and refreshing the noise tile.

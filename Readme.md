@@ -1,7 +1,7 @@
 # cartesius
 
 A powerful, cache-friendly **multi-chart grid widget** for Rust built on top of
-[`iced`](https://github.com/iced-rs/iced) (`0.13.1`) and [`plotters-iced`](https://github.com/plotters-rs/plotters-iced).
+[`iced`](https://github.com/iced-rs/iced) (`0.14`) and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 
 `cartesius` arranges interactive 2D charts, interactive depth-sorted 3D charts, and GPU-accelerated RGB8 images
 in an automatic near-square grid that embeds directly into any `iced` view. The charts can be updated with new data - either on a timed basis or via program control - to display live data.
@@ -22,18 +22,18 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 
 ## Installation
 
-Add `cartesius` to your `Cargo.toml` (targets **Rust 1.85 / Edition 2024**):
+Add `cartesius` to your `Cargo.toml` (targets **Rust 1.88 / Edition 2024**):
 
 ```toml
 [dependencies]
-cartesius = "0.2.4"
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
+cartesius = "0.3"
+iced = { version = "0.14", features = ["canvas", "image-without-codecs"] }
 ```
 
 If your application uses timers or subscriptions (such as `iced::time::every`), enable `iced`'s `"tokio"` feature as well:
 
 ```toml
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs", "tokio"] }
 ```
 
 ### Crate Dependencies Reference
@@ -43,14 +43,14 @@ iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "toki
 ```toml
 [dependencies]
 bytes = "1"
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs"] }
 plotters = "0.3.7"
-plotters-iced = "0.11.0"
+plotters-iced2 = "0.14"
 thiserror = "2.0"
 tracing = "0.1"
 
 [dev-dependencies]
-iced = { version = "0.13.1", features = ["canvas", "image-without-codecs", "tokio"] }
+iced = { version = "0.14", features = ["canvas", "image-without-codecs", "tokio"] }
 rand = "0.10"
 spline-approx = "0.3"
 ```

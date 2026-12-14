@@ -21,7 +21,8 @@ use iced::{
 
 /// Launches the interactive dual-3D-chart demo application.
 fn main() -> iced::Result {
-    iced::application("Interactive 3D Charts (Per-Tile)", App::update, App::view)
+    iced::application(App::new, App::update, App::view)
+        .title("Interactive 3D Charts (Per-Tile)")
         .antialiasing(true)
         .run()
 }

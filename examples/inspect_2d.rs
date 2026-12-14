@@ -30,7 +30,8 @@ use iced::{
 
 /// Launches the interactive 2D data inspection showcase application.
 fn main() -> iced::Result {
-    iced::application("Interactive 2D Data Inspection", InspectApp::update, InspectApp::view)
+    iced::application(InspectApp::new, InspectApp::update, InspectApp::view)
+        .title("Interactive 2D Data Inspection")
         .antialiasing(true)
         .run()
 }

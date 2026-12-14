@@ -6,7 +6,7 @@ rust-version = "1.88"
 
 description = "Powerful scientific, interactive 2D and 3D graphics library on top of iced"
 repository = "https://github.com/AlfredWeirich/tiny_plot_lib"
-keywords = ["plot", "chart", "2d", "3d", "grid", "scientific", "interactive"]
+keywords = ["plot", "chart", "2d", "3d", "scientific", "interactive"]
 categories = ["graphics", "visualization"]
 license = "MIT OR Apache-2.0"
 exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]

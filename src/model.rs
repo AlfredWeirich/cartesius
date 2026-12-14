@@ -477,6 +477,8 @@ pub struct SingleChart {
     y_max: Option<f32>,
     linked_x_group: Option<String>,
     crosshair: bool,
+    x_label_area_size: Option<u32>,
+    y_label_area_size: Option<u32>,
 }
 
 impl Default for SingleChart {
@@ -496,6 +498,8 @@ impl Default for SingleChart {
             y_max: None,
             linked_x_group: None,
             crosshair: true,
+            x_label_area_size: None,
+            y_label_area_size: None,
         }
     }
 }
@@ -688,6 +692,38 @@ impl SingleChart {
     #[must_use]
     pub fn crosshair(&self) -> bool {
         self.crosshair
+    }
+
+    /// Overrides the bottom margin (in pixels) reserved for the X-axis tick labels and description.
+    ///
+    /// When unset, defaults to `45` px if an X-axis label is present or `25` px otherwise.
+    #[must_use]
+    pub fn with_x_label_area_size(mut self, px: u32) -> Self {
+        self.x_label_area_size = Some(px);
+        self
+    }
+
+    /// Returns the custom bottom X-axis label area size in pixels, if configured.
+    #[must_use]
+    pub fn x_label_area_size(&self) -> Option<u32> {
+        self.x_label_area_size
+    }
+
+    /// Overrides the left margin (in pixels) reserved for the Y-axis tick labels and rotated description.
+    ///
+    /// Increase this value when wide Y-axis tick values (e.g., scientific notation or negative
+    /// multi-digit numbers) would otherwise overlap the rotated Y-axis label. When unset, defaults
+    /// to `64` px if a Y-axis label is present or `35` px otherwise.
+    #[must_use]
+    pub fn with_y_label_area_size(mut self, px: u32) -> Self {
+        self.y_label_area_size = Some(px);
+        self
+    }
+
+    /// Returns the custom left Y-axis label area size in pixels, if configured.
+    #[must_use]
+    pub fn y_label_area_size(&self) -> Option<u32> {
+        self.y_label_area_size
     }
 }
 

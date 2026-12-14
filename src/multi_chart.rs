@@ -484,7 +484,35 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
         R: plotters_iced2::Renderer,
         F: Fn(&mut iced::widget::canvas::Frame),
     {
-        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, |frame| {
+            f(frame);
+            if size.width >= MIN_TILE_PX as f32
+                && size.height >= MIN_TILE_PX as f32
+                && let GridItem::Chart(chart) = &self.tile.item
+                && let Some(y_lab) = &chart.y_axis_label
+                && !y_lab.is_empty()
+            {
+                let (_, top, bottom) = plot_margins_2d(chart);
+                let plot_y0 = top as f32;
+                let plot_h = (size.height - plot_y0 - bottom as f32).max(0.0);
+                let center_y = plot_y0 + plot_h * 0.5;
+                let [fr, fg, fb] = self.theme.foreground;
+
+                frame.with_save(|frame| {
+                    frame.translate(iced::Vector::new(11.0, center_y));
+                    frame.rotate(-std::f32::consts::FRAC_PI_2);
+                    frame.fill_text(canvas::Text {
+                        content: y_lab.clone(),
+                        position: Point::ORIGIN,
+                        color: Color::from_rgb8(fr, fg, fb),
+                        size: iced::Pixels(15.0),
+                        align_x: iced::widget::text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        ..canvas::Text::default()
+                    });
+                });
+            }
+        })
     }
 
     fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {

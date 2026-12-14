@@ -12,9 +12,11 @@ use crate::theme::ChartTheme;
 /// Returns the `(left, top, bottom)` label/caption pixel margins reserved around a 2D plot area.
 #[must_use]
 pub(crate) fn plot_margins_2d(chart: &SingleChart) -> (u32, u32, u32) {
-    let left = if chart.y_axis_label.is_some() { 45 } else { 35 };
+    let default_left = if chart.y_axis_label.is_some() { 64 } else { 35 };
+    let default_bottom = if chart.x_axis_label.is_some() { 45 } else { 25 };
+    let left = chart.y_label_area_size().unwrap_or(default_left);
     let top = if chart.title.is_empty() { 0 } else { 24 };
-    let bottom = if chart.x_axis_label.is_some() { 45 } else { 25 };
+    let bottom = chart.x_label_area_size().unwrap_or(default_bottom);
     (left, top, bottom)
 }
 
@@ -113,9 +115,9 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
             if let Some(x_lab) = &single_chart.x_axis_label {
                 mesh.x_desc(x_lab);
             }
-            if let Some(y_lab) = &single_chart.y_axis_label {
-                mesh.y_desc(y_lab);
-            }
+            // Note: `y_axis_label` is rendered rotated -90° directly on the `iced` canvas frame
+            // in `Tile2DView::draw` because `plotters-iced2` does not apply `FontTransform`
+            // text rotation.
 
             if let Err(err) = mesh
                 .axis_style(fg)
@@ -548,5 +550,19 @@ mod tests {
                 .any(|px| *px != [255, 255, 255]),
             "expected non-blank semi-log chart pixels"
         );
+    }
+
+    #[test]
+    fn plot_margins_2d_respects_defaults_and_custom_overrides() {
+        let plain = SingleChart::new("");
+        assert_eq!(plot_margins_2d(&plain), (35, 0, 25));
+
+        let labeled = SingleChart::new("Title").x_label("X").y_label("Y");
+        assert_eq!(plot_margins_2d(&labeled), (64, 24, 45));
+
+        let custom = labeled.with_y_label_area_size(80).with_x_label_area_size(52);
+        assert_eq!(custom.y_label_area_size(), Some(80));
+        assert_eq!(custom.x_label_area_size(), Some(52));
+        assert_eq!(plot_margins_2d(&custom), (80, 24, 52));
     }
 }

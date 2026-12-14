@@ -209,7 +209,9 @@ fn make_decay_chart(log_y: bool) -> SingleChart {
         .x_label("Time (min)")
         .y_label("Counts / min")
         .log_scale(false, log_y)
+        .with_y_label_area_size(80)
         .with_linked_x_group("decay")
+        
 }
 
 /// Builds the `Measured − Fit` residuals chart synchronized with the decay charts' X axis.

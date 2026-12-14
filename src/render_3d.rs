@@ -1,4 +1,11 @@
 //! 3D Cartesian chart rendering with back-to-front depth sorting and theme support.
+//!
+//! Renders [`Chart3D`] instances onto any `plotters` [`DrawingBackend`]. Camera zoom and pan are
+//! applied in 3D world space (by transforming the visible bounding box via [`transform_bounds_3d`])
+//! rather than scaling the projection matrix past [`MAX_SAFE_PROJECTION_SCALE`], which prevents
+//! `plotters` from clamping or distorting projected coordinates. Scatter markers across all 3D
+//! series are globally depth-sorted (painter's algorithm) so nearer points always occlude farther
+//! ones.
 
 use plotters::coord::Shift;
 use plotters::prelude::*;
@@ -28,13 +35,18 @@ pub(crate) struct Camera3DView {
 
 /// Pre-styled 3D scatter marker ready for back-to-front painter's sorting.
 struct DepthSortedMarker {
+    /// 3D data-space position `(x, y, z)`.
     pos: (f32, f32, f32),
+    /// Marker radius in backend pixels.
     radius: i32,
+    /// Resolved fill or stroke style (including any per-point RGB override).
     style: ShapeStyle,
 }
 
 /// Sorts `(depth, payload)` items back-to-front (largest projection distance first)
 /// according to `plotters`' `projected_depth` convention.
+///
+/// Drawing markers in this order ensures nearer points always render on top of farther points.
 pub(crate) fn sort_back_to_front<T>(items: &mut [(i32, T)]) {
     items.sort_by_key(|a| std::cmp::Reverse(a.0));
 }
@@ -42,8 +54,15 @@ pub(crate) fn sort_back_to_front<T>(items: &mut [(i32, T)]) {
 /// Renders a single 3D chart into `area` using `camera` and `theme`.
 ///
 /// Zooming and panning transform the visible 3D data volume in world space while keeping the
-/// projection scale inside the viewport-safe range, and clip scatter/line geometry cleanly
-/// against the visible 3D box so points and lines never stick to viewport edges.
+/// projection scale inside `0.1..=MAX_SAFE_PROJECTION_SCALE`, and clip scatter/line geometry
+/// cleanly against the visible 3D box so points and lines never stick to viewport edges.
+///
+/// # Arguments
+///
+/// - `chart`: The 3D chart model containing series, axis labels, and title.
+/// - `camera`: Effective [`Camera3DView`] combining base orientation with local interactive deltas.
+/// - `area`: Target `plotters` drawing area for this tile.
+/// - `theme`: Active [`ChartTheme`] for background, axes, labels, and legend styling.
 pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     chart: &Chart3D,
     camera: Camera3DView,

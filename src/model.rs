@@ -1,4 +1,9 @@
 //! Core data structures for 2D charts, 3D charts, and raw RGB8 images.
+//!
+//! Types in this module follow a fluent builder pattern (`with_*`, `add_series`, `x_label`,
+//! `y_label`) for ergonomic construction while enforcing invariants at the boundary (e.g.,
+//! validated RGB8 buffer lengths in [`RawImage::try_new`], validated axis bounds in
+//! [`SingleChart::try_with_x_range`], and bounded sliding windows in [`Series`] / [`Series3D`]).
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -26,6 +31,11 @@ pub fn expected_rgb_len(width: u32, height: u32) -> Option<usize> {
 }
 
 /// A validated raw RGB8 image buffer displayed inside a [`crate::MultiChart`] tile.
+///
+/// The buffer is guaranteed to contain exactly `width * height * 3` bytes (tightly packed
+/// `R, G, B` triples in row-major order) with non-zero dimensions. When placed into a
+/// [`crate::MultiChart`], `cartesius` converts it once into a zero-copy `bytes::Bytes` RGBA8 GPU
+/// texture handle so redraws require no CPU re-encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawImage {
     /// Optional caption drawn above the image.
@@ -126,7 +136,11 @@ impl RawImage {
     }
 }
 
-/// Data for a single point in a 2D plot.
+/// Data for a single sample in a 2D plot.
+///
+/// Can be constructed ergonomically via [`PointData::new`] with optional builder overrides
+/// ([`PointData::with_color`], [`PointData::with_radius`], [`PointData::with_y_err`]), or
+/// converted directly from `(f32, f32)` tuples via `From<(f32, f32)>`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointData {
     /// Horizontal coordinate.
@@ -273,6 +287,10 @@ impl SeriesStyle {
 }
 
 /// A 2D data series with optional sliding-window capacity.
+///
+/// Points are stored in a [`VecDeque`] so appending live streaming samples via
+/// [`Series::push_point`] and evicting oldest points when `window_len` is reached runs in O(1)
+/// amortized time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     /// Legend label for the series (empty labels are omitted from the legend).
@@ -365,6 +383,9 @@ impl Series {
 }
 
 /// A 3D data series with optional sliding-window capacity.
+///
+/// Mirrors [`Series`] for three-dimensional [`Point3D`] samples, supporting O(1) amortized live
+/// streaming updates when `window_len` is set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series3D {
     /// Legend label for the series (empty labels are omitted from the legend).
@@ -456,7 +477,12 @@ impl Series3D {
     }
 }
 
-/// Configuration and data for a 2D Cartesian chart tile.
+/// Configuration and data for an interactive 2D Cartesian chart tile.
+///
+/// Supports linear and logarithmic X/Y axes, manual or error-bar-aware auto-scaled bounds,
+/// vertical error bars (`PointData::with_y_err`), hover crosshairs with nearest-point tooltips,
+/// synchronized X-axis groups (`with_linked_x_group`), and configurable axis label margins
+/// (`with_y_label_area_size`, `with_x_label_area_size`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SingleChart {
     /// Optional caption drawn at the top of the chart.
@@ -743,6 +769,10 @@ fn validate_axis_range(min: f32, max: f32, is_log: bool) -> Result<(), Cartesius
 }
 
 /// Configuration and data for an interactive 3D Cartesian chart tile.
+///
+/// Defaults to `pitch = 0.5 rad`, `yaw = 0.5 rad`, and `scale = 0.7`. Every `Chart3D` tile inside
+/// a [`crate::MultiChart`] automatically supports local mouse rotation, screen-space panning,
+/// world-space scroll zooming, and double-click reset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart3D {
     /// Optional caption drawn at the top of the 3D chart.

@@ -1,4 +1,18 @@
-//! 2D Cartesian chart rendering.
+//! 2D Cartesian chart and vertical error-bar rendering.
+//!
+//! Renders [`SingleChart`] instances onto any `plotters` [`DrawingBackend`] (both `iced` canvas
+//! tiles and headless `BitMapBackend` buffers used in tests) across all four combinations of
+//! linear and logarithmic X/Y axes.
+//!
+//! # Rendering Order
+//!
+//! 1. Optional tile background fill from [`ChartTheme`].
+//! 2. Axis mesh, tick labels, grid lines, and X-axis description (`y_axis_label` is drawn rotated
+//!    −90° on the `iced` canvas in `multi_chart::Tile2DView::draw`).
+//! 3. Per-series viewport-clipped vertical error bars (`y ± y_err`), drawn **before** markers and
+//!    polylines so data points remain visually crisp on top.
+//! 4. Clipped 2D polylines (`SeriesStyle::Line`) or scatter markers (`SeriesStyle::Scatter`).
+//! 5. Optional upper-right legend box when at least one series has a non-empty label.
 
 use plotters::coord::Shift;
 use plotters::prelude::*;
@@ -10,6 +24,16 @@ use crate::model::{Series, SeriesStyle, SingleChart};
 use crate::theme::ChartTheme;
 
 /// Returns the `(left, top, bottom)` label/caption pixel margins reserved around a 2D plot area.
+///
+/// This function is the single source of truth shared between `plotters` chart construction
+/// ([`draw_single_chart`]), the rotated Y-axis label placement, and all 2D mouse interactions
+/// (crosshair, nearest-point snapping, panning, zooming, and box zoom).
+///
+/// # Defaults
+///
+/// - `left`: `chart.y_label_area_size()` or `64` px when a Y-axis label is present (`35` px otherwise).
+/// - `top`: `24` px when a non-empty title caption is present (`0` px otherwise).
+/// - `bottom`: `chart.x_label_area_size()` or `45` px when an X-axis label is present (`25` px otherwise).
 #[must_use]
 pub(crate) fn plot_margins_2d(chart: &SingleChart) -> (u32, u32, u32) {
     let default_left = if chart.y_axis_label.is_some() { 64 } else { 35 };
@@ -176,21 +200,32 @@ fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
     RGBColor(r, g, b)
 }
 
+/// Half-width (in backend pixels) of the horizontal end caps drawn on vertical error bars
+/// (`2 * ERROR_BAR_CAP_HALF_PX = 6 px` total cap width).
 const ERROR_BAR_CAP_HALF_PX: i32 = 3;
 
 /// Clipped vertical error bar geometry in data coordinates ready for linear or logarithmic
 /// rendering.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ClippedErrorBar {
+    /// Horizontal data coordinate of the bar.
     x: f32,
+    /// Lower vertical endpoint after clipping to `[ymin, ymax]` (and `> 0.0` when `log_y` is active).
     y_lo: f32,
+    /// Upper vertical endpoint after clipping to `[ymin, ymax]`.
     y_hi: f32,
+    /// Whether the lower end cap lies inside the visible domain and should be drawn.
     draw_low_cap: bool,
+    /// Whether the upper end cap lies inside the visible domain and should be drawn.
     draw_high_cap: bool,
 }
 
 /// Clips a symmetric vertical error bar (`y ± err`) against the visible 2D plot `bounds`,
 /// preserving logarithmic-axis positivity (`> 0.0`) and suppressing end caps on clipped ends.
+///
+/// Returns `None` if `x`, `y`, or `err` is non-finite, `err <= 0.0`, `x` lies outside `[xmin, xmax]`
+/// (or `<= 0.0` on a log-X axis), or the vertical interval `[y - err, y + err]` does not overlap
+/// `[ymin, ymax]`.
 #[must_use]
 fn clip_vertical_error_bar(
     x: f32,
@@ -247,6 +282,10 @@ fn clip_vertical_error_bar(
 /// Draws viewport-clipped vertical error bars (`y ± y_err`) with horizontal end caps for all
 /// points in `series` that specify a valid positive `y_err`, without drawing an extra midpoint
 /// marker or polluting the legend.
+///
+/// Uses a fast-path early return when no point in `series` carries `y_err`, and batches all stems
+/// and caps into two `chart.draw_series(...)` calls so rendering works identically across linear
+/// and logarithmic coordinate specs.
 fn draw_vertical_error_bars<DB, CTX>(
     chart: &mut ChartContext<DB, CTX>,
     series: &Series,

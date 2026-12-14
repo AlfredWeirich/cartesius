@@ -1,4 +1,8 @@
 //! Lightweight interactive 2D canvas overlay drawing (crosshair, nearest-point tooltip, and box zoom).
+//!
+//! This overlay renders on an `iced` canvas stacked above the cached `plotters` chart tile so that
+//! cursor movement, crosshair updates, and box-zoom previews never invalidate or redraw the
+//! underlying chart geometry.
 
 use iced::widget::canvas::{Frame, Path, Stroke, Text};
 use iced::{Color, Point, Size};
@@ -10,6 +14,7 @@ use crate::layout::{
 use crate::model::SingleChart;
 use crate::theme::ChartTheme;
 
+/// Maximum pixel distance from the cursor within which the crosshair snaps to a data point.
 const SNAP_RADIUS_PX: f32 = 28.0;
 
 /// Hover source rendered on a 2D chart tile's overlay layer.
@@ -23,6 +28,17 @@ pub(crate) enum Hover2D {
 
 /// Draws the interactive 2D overlay (box-zoom selection, crosshair, nearest-point highlight, and
 /// coordinate tooltip) directly on top of the cached Plotters chart without triggering a chart redraw.
+///
+/// # Arguments
+///
+/// - `frame`: Target `iced` canvas frame covering the tile bounds.
+/// - `chart`: Underlying 2D chart model used for bounds, log flags, and nearest-point snapping.
+/// - `view`: Current pan/zoom [`View2DTransform`] of this tile.
+/// - `plot_rect`: Inner plotting rectangle `(plot_x0, plot_y0, plot_w, plot_h)` in tile-local pixels.
+/// - `hover`: Optional local cursor position or linked-X data coordinate from a sibling tile.
+/// - `box_zoom`: Optional `(start, end)` drag corners in tile-local pixels while box-zooming;
+///   when active, the crosshair/tooltip is suppressed to keep the selection uncluttered.
+/// - `theme`: Active [`ChartTheme`] used for crosshair, marker halo, and tooltip styling.
 pub(crate) fn draw_2d_overlay(
     frame: &mut Frame,
     chart: &SingleChart,
@@ -148,6 +164,9 @@ pub(crate) fn draw_2d_overlay(
 }
 
 /// Draws a high-contrast halo ring and colored dot highlighting a snapped 2D data point.
+///
+/// The outer halo uses the theme's legend background color so the highlighted dot stays clearly
+/// legible over both light and dark series lines.
 fn draw_snap_marker(frame: &mut Frame, center: Point, rgb: [u8; 3], theme: &ChartTheme) {
     let [br, bg, bb] = theme.legend_background;
     frame.fill(&Path::circle(center, 6.5), Color::from_rgb8(br, bg, bb));
@@ -158,6 +177,9 @@ fn draw_snap_marker(frame: &mut Frame, center: Point, rgb: [u8; 3], theme: &Char
 }
 
 /// Draws a themed tooltip box near `anchor`, automatically flipping sides to stay inside `plot_rect`.
+///
+/// Width is estimated from the longest line's Unicode character count (`chars().count()`) so
+/// multi-byte symbols such as `±` do not inflate the box width.
 fn draw_tooltip(
     frame: &mut Frame,
     anchor: Point,
@@ -177,6 +199,8 @@ fn draw_tooltip(
     let box_h = if header.is_some() { 40.0 } else { 24.0 };
     let offset = 12.0;
 
+    // Prefer placing the tooltip above-right of the anchor; flip horizontally/vertically when it
+    // would overflow the right or top edge of the plot area.
     let mut x = anchor.x + offset;
     if x + box_w > plot_x1 - 4.0 {
         x = (anchor.x - offset - box_w).max(plot_x0 + 4.0);
@@ -250,6 +274,10 @@ pub(crate) fn format_point_coords(x: f32, y: f32, y_err: Option<f32>) -> String 
 }
 
 /// Formats a floating-point coordinate concisely for 2D tooltip display.
+///
+/// Uses scientific notation (`2.50e4`, `2.50e-4`) for very large (`>= 10_000`) or very small
+/// (`< 0.001`) magnitudes, and trims trailing fractional zeros (normalizing `-0` to `"0"`)
+/// otherwise.
 #[must_use]
 pub(crate) fn format_coord(value: f32) -> String {
     if !value.is_finite() {

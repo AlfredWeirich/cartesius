@@ -1,6 +1,14 @@
 //! Domain-specific error types for `cartesius`.
+//!
+//! All fallible constructors (such as [`crate::RawImage::try_new`] and
+//! [`crate::SingleChart::try_with_x_range`]) and cache-invalidating mutators on
+//! [`crate::MultiChart`] return [`CartesiusError`] instead of panicking on invalid indices,
+//! mismatched tile variants, or malformed numeric/image inputs.
 
-/// Errors returned by `cartesius` constructors and mutators.
+/// Typed errors returned by `cartesius` constructors and mutators.
+///
+/// Each variant carries the offending values (such as indices, dimensions, or axis bounds) so
+/// callers can diagnose or present actionable error messages without parsing strings.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CartesiusError {
     /// A grid item index was outside the bounds of [`crate::MultiChart`].

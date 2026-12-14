@@ -1,4 +1,20 @@
-//! Layout, bounds calculation, logarithmic tick generation, and 2D line clipping helpers.
+//! Layout, bounds calculation, logarithmic tick generation, 2D/3D clipping, and snapping helpers.
+//!
+//! All functions in this module are pure, deterministic math utilities decoupled from `iced` and
+//! `plotters` rendering backends so they can be unit-tested headlessly.
+//!
+//! # Responsibilities
+//!
+//! - **Grid layout:** [`calculate_grid`] computes near-square `(rows, cols)` dimensions.
+//! - **2D bounds & transforms:** [`pad_axis`], [`bounds_for_chart`], [`resolve_2d_bounds_with_view`],
+//!   [`transform_axis_2d`], [`apply_box_zoom_2d`], and [`sync_x_view_from_range`] handle linear and
+//!   logarithmic axis scaling, error-bar expansion, panning, zooming, and linked-X synchronization.
+//! - **2D hover snapping:** [`find_nearest_point_2d`], [`data_to_screen_frac`], and
+//!   [`screen_frac_to_data`] map between data coordinates and tile-local pixels.
+//! - **2D & 3D clipping:** Liang-Barsky segment clippers ([`clip_segment_to_rect`],
+//!   [`clip_segment_to_box_3d`]) and polyline splitters ([`split_and_clip_polyline`],
+//!   [`split_and_clip_polyline_3d`]) prevent out-of-bounds geometry from drawing over axes or
+//!   connecting across `NaN` gaps.
 
 use std::collections::VecDeque;
 
@@ -26,6 +42,12 @@ pub(crate) fn calculate_grid(n: usize) -> (usize, usize) {
 }
 
 /// Pads an axis `[min, max]` interval using linear or multiplicative logarithmic padding.
+///
+/// - **Linear (`is_log == false`):** Expands `[min, max]` by 5 % on each side, or `±1.0` when
+///   `min == max`.
+/// - **Logarithmic (`is_log == true`):** Expands by 5 % in `log10` space (or `±0.5` decades for a
+///   single point), clamping exponents to `[-37.0, 38.0]` so results stay strictly positive and
+///   finite in `f32`. Falls back to `(0.1, 10.0)` if inputs are non-finite or non-positive.
 #[must_use]
 pub(crate) fn pad_axis(min: f32, max: f32, is_log: bool) -> (f32, f32) {
     if is_log {
@@ -55,7 +77,11 @@ pub(crate) fn pad_axis(min: f32, max: f32, is_log: bool) -> (f32, f32) {
     }
 }
 
-/// Computes auto-scaled bounds for a 2D chart, respecting logarithmic axes.
+/// Computes auto-scaled bounds for a 2D chart, respecting logarithmic axes and vertical error bars.
+///
+/// Only scans axes that have at least one unset manual bound (`x_min`/`x_max` or `y_min`/`y_max`).
+/// Valid positive `y_err` values expand the Y range to `[y - y_err, y + y_err]`, while guarding
+/// logarithmic Y axes against `y - y_err <= 0.0` so `pad_axis` never falls back to `(0.1, 10.0)`.
 #[must_use]
 pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Option<AxisBounds>) {
     let need_x = chart.x_min().is_none() || chart.x_max().is_none();
@@ -526,6 +552,10 @@ pub(crate) fn bounds_for_chart_3d(chart: &Chart3D) -> ((f32, f32), (f32, f32), (
 }
 
 /// Generates logarithmic 1-2-5 tick key points inside `[min, max]`, safe against exponent overflow.
+///
+/// Iterates over decades `10^e` with `e ∈ [-37, 38]` (the safe finite `f32` range) and emits
+/// `{1, 2, 5} × 10^e` values falling inside `[min, max]`. If the interval is narrower than a
+/// 1-2-5 step, falls back to `[min, max]` so `plotters` still draws visible tick marks.
 #[must_use]
 pub(crate) fn default_log_keys_f32(min: f32, max: f32) -> Vec<f32> {
     if !min.is_finite() || !max.is_finite() || min <= 0.0 || max <= 0.0 || min >= max {
@@ -560,6 +590,10 @@ pub(crate) fn default_log_keys_f32(min: f32, max: f32) -> Vec<f32> {
 
 /// Clips a 2D line segment `(p0, p1)` against the axis-aligned rectangle `bounds = (xmin, xmax, ymin, ymax)`
 /// using the Liang-Barsky algorithm.
+///
+/// Parameterizes the segment as `P(t) = p0 + t * (p1 - p0)` for `t ∈ [0, 1]` and narrows `[t0, t1]`
+/// against each of the four half-space constraints `p * t <= q`. Returns `None` if the segment lies
+/// completely outside `bounds`.
 #[must_use]
 pub(crate) fn clip_segment_to_rect(
     p0: (f32, f32),
@@ -720,6 +754,9 @@ pub(crate) fn zoom_bounds_3d(bounds: Bounds3D, zoom: f64) -> Bounds3D {
 
 /// Clips a 3D line segment `(p0, p1)` against the axis-aligned box `bounds` using
 /// the 3D Liang-Barsky algorithm.
+///
+/// Parameterizes the segment as `P(t) = p0 + t * (p1 - p0)` for `t ∈ [0, 1]` against all six
+/// axis-aligned faces of `bounds`. Returns `None` if the segment does not intersect the box.
 #[must_use]
 pub(crate) fn clip_segment_to_box_3d(
     p0: Vec3,

@@ -1,5 +1,19 @@
 //! Multi-chart grid widget with per-tile canvas caching, GPU-accelerated image tiles,
-//! configurable themes, and local 3D mouse rotation/zoom interaction.
+//! configurable themes, and local interactive 2D/3D mouse controls.
+//!
+//! # Tile Layering Architecture
+//!
+//! - **2D chart tiles ([`GridItem::Chart`]):** Rendered as a `Stack` with a cached
+//!   `plotters-iced2` `ChartWidget` (`Tile2DView`, which also draws the −90° rotated Y-axis label
+//!   into the tile cache) underneath a lightweight `Tile2DOverlay` canvas program that handles
+//!   hover crosshairs, nearest-point tooltips, pan, zoom, box zoom, and linked-X synchronization
+//!   without invalidating the chart cache on hover.
+//! - **3D chart tiles ([`GridItem::Chart3D`]):** Rendered as a `Stack` with a cached `Tile3DView`
+//!   underneath a transparent `Tile3DOverlay` canvas program that captures mouse rotation,
+//!   screen-space panning, world-space scroll zooming, and double-click resets and requests
+//!   immediate reactive redraws in `iced 0.14`.
+//! - **Image tiles ([`GridItem::Image`]):** Uploaded once as zero-copy `bytes::Bytes` RGBA8 GPU
+//!   texture handles and displayed via `iced::widget::image`.
 
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -30,17 +44,29 @@ use crate::render_2d::{draw_single_chart, plot_margins_2d};
 use crate::render_3d::{Camera3DView, MAX_SAFE_PROJECTION_SCALE, draw_single_chart_3d};
 use crate::theme::ChartTheme;
 
+/// Minimum tile width/height in pixels below which chart rendering is skipped to avoid degenerate layouts.
 const MIN_TILE_PX: u32 = 60;
+/// Minimum interactive 2D zoom factor (`0.1×` zoomed out).
 const MIN_2D_ZOOM: f64 = 0.1;
+/// Maximum interactive 2D zoom factor (`100×` zoomed in).
 const MAX_2D_ZOOM: f64 = 100.0;
+/// Maximum normalized 2D pan offset in fractions of the base axis span.
 const MAX_2D_PAN: f64 = 50.0;
+/// Minimum box-zoom selection width and height in pixels required to trigger a zoom.
 const MIN_BOX_ZOOM_PX: f32 = 8.0;
+/// Maximum 3D camera pitch magnitude in radians (just below `π/2` to prevent gimbal flip).
 const MAX_PITCH: f64 = FRAC_PI_2 - 0.05;
+/// Minimum interactive 3D world-space zoom factor (`0.25×`).
 const MIN_3D_ZOOM: f64 = 0.25;
+/// Maximum interactive 3D world-space zoom factor (`20×`).
 const MAX_3D_ZOOM: f64 = 20.0;
+/// Maximum normalized 3D pan offset per axis in fractions of the base axis span.
 const MAX_3D_PAN: f64 = 10.0;
+/// Radians of 3D camera rotation per pixel dragged.
 const DRAG_SENSITIVITY: f64 = 0.01;
+/// Maximum elapsed time between two left-clicks to be recognized as a double-click reset.
 const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(350);
+/// Maximum squared cursor distance (in pixels²) between two clicks of a double-click (`6 px` radius).
 const DOUBLE_CLICK_MAX_DIST_SQ: f32 = 36.0;
 
 /// Converts a validated RGB8 slice into a tightly packed RGBA8 [`Bytes`] buffer (alpha = 255)
@@ -110,6 +136,7 @@ impl fmt::Debug for GridTile {
 }
 
 impl GridTile {
+    /// Wraps a [`GridItem`] in a new tile with a fresh canvas cache and optional GPU image handle.
     fn new(item: GridItem) -> Self {
         let image_handle = match &item {
             GridItem::Image(img) => Some(build_image_handle(img)),
@@ -127,27 +154,33 @@ impl GridTile {
         }
     }
 
+    /// Clears this tile's canvas cache and increments `cache_generation` so the next frame redraws.
     fn invalidate(&self) {
         self.cache.clear();
         self.cache_generation
             .set(self.cache_generation.get().saturating_add(1));
     }
 
+    /// Rebuilds the RGBA8 GPU texture handle from the current [`RawImage`] pixels, if applicable.
     fn refresh_image_handle(&mut self) {
         if let GridItem::Image(img) = &self.item {
             self.image_handle = Some(build_image_handle(img));
         }
     }
 
+    /// Returns the combined `(pitch, yaw, effective_scale)` for a 3D tile, or `None` for other tiles.
     fn effective_3d_camera(&self) -> Option<(f64, f64, f64)> {
         let cam = self.effective_3d_render_camera()?;
         Some((cam.pitch, cam.yaw, cam.base_scale * cam.zoom))
     }
 
+    /// Returns the active normalized 3D pan offset `(pan_x, pan_y, pan_z)` for a 3D tile.
     fn effective_3d_pan(&self) -> Option<(f64, f64, f64)> {
         self.effective_3d_render_camera().map(|cam| cam.pan)
     }
 
+    /// Builds the clamped [`Camera3DView`] by merging the base [`Chart3D`] orientation with local
+    /// interactive mouse deltas.
     fn effective_3d_render_camera(&self) -> Option<Camera3DView> {
         let GridItem::Chart3D(chart) = &self.item else {
             return None;
@@ -170,6 +203,7 @@ impl GridTile {
         })
     }
 
+    /// Applies an incremental `(delta_yaw, delta_pitch)` rotation in radians and invalidates the cache.
     fn apply_local_3d_rotation(&self, delta_yaw: f64, delta_pitch: f64) {
         if !delta_yaw.is_finite() || !delta_pitch.is_finite() {
             return;
@@ -185,6 +219,7 @@ impl GridTile {
         self.invalidate();
     }
 
+    /// Multiplies the 3D tile's world-space zoom by `factor` (clamped to `[MIN_3D_ZOOM, MAX_3D_ZOOM]`).
     fn apply_local_3d_zoom(&self, factor: f64) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
@@ -230,6 +265,7 @@ impl GridTile {
         self.apply_local_3d_pan(dpx, dpy, dpz);
     }
 
+    /// Shifts a 3D tile's normalized pan offset by `(dx, dy, dz)` and invalidates its cache.
     fn apply_local_3d_pan(&self, dx: f64, dy: f64, dz: f64) {
         if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
             return;
@@ -247,6 +283,7 @@ impl GridTile {
         self.invalidate();
     }
 
+    /// Resets any interactive 3D rotation, zoom, and pan deltas back to their initial state.
     fn reset_3d_interaction(&self) {
         self.camera_delta.set(Interactive3DDelta::default());
         self.invalidate();
@@ -465,7 +502,7 @@ fn sync_linked_x_hover(tiles: &[GridTile], source_idx: usize, data_x: Option<f32
     }
 }
 
-/// Pure cached `plotters-iced` [`Chart`] adapter for rendering a single 2D chart tile.
+/// Pure cached `plotters-iced2` [`Chart`] adapter for rendering a single 2D chart tile.
 ///
 /// Interactive mouse events and overlays (crosshair, nearest-point tooltip, box zoom) are handled
 /// by [`Tile2DOverlay`] layered above this widget so hover movement never invalidates the chart cache.

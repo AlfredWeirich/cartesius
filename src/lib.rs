@@ -1,58 +1,179 @@
-//! A lightweight, cache-friendly multi-chart grid widget built on top of `iced` and `plotters-iced`.
+//! A cache-friendly scientific 2D/3D multi-chart grid library for Rust built on top
+//! of [`iced`](https://github.com/iced-rs/iced) (`0.14`), [`plotters`](https://github.com/plotters-rs/plotters),
+//! and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 //!
-//! `cartesius` supports interactive 2D line and scatter/bubble charts (including logarithmic
-//! scales, hover crosshair with nearest-point tooltips, box zoom, and linked X-axis groups),
-//! interactive depth-sorted 3D line and scatter charts (per-tile mouse drag to rotate, pan, and
-//! wheel zoom), GPU-accelerated raw RGB8 images, and configurable light/dark [`ChartTheme`] styling.
+//! `cartesius` arranges interactive 2D charts, interactive depth-sorted 3D charts, and
+//! GPU-accelerated raw RGB8 images into an automatic near-square grid ([`MultiChart`]) that embeds
+//! directly into any `iced` view — or launches standalone via [`run_static`].
 //!
-//! Each tile owns its own canvas cache (or GPU texture handle for images), so updating a single
-//! live series never forces unrelated static tiles to redraw.
+//! # Key Features
 //!
-//! # Quick Example
+//! - **Per-tile caching:** Every tile owns its own `iced::widget::canvas::Cache` (or GPU texture
+//!   handle for [`RawImage`] tiles). Updating a single live series via [`MultiChart::push_to_series`]
+//!   or [`MultiChart::update_chart`] invalidates only that tile and never forces static sibling
+//!   tiles to redraw.
+//! - **Interactive 2D charts ([`SingleChart`]):**
+//!   - Linear and logarithmic X/Y axes (`SingleChart::log_scale`) with safe multiplicative padding.
+//!   - **Vertical error bars (`±σ`):** Attach symmetric uncertainties with [`PointData::with_y_err`].
+//!     Error bars are rendered underneath both [`SeriesStyle::Scatter`] and [`SeriesStyle::Line`]
+//!     series, respect per-point colors, clip cleanly to zoomed/panned viewports and log-Y domains,
+//!     and expand auto-scaled Y bounds automatically.
+//!   - **Hover crosshair & nearest-point tooltip:** Hovering draws a crosshair, snaps to the nearest
+//!     visible point, and displays formatted `(x, y)` coordinates (including `± y_err` when present)
+//!     in an overlay layer that never invalidates the underlying chart cache.
+//!   - **Pan, zoom & box zoom:** Left/right/middle-drag to pan, scroll wheel for cursor-centered
+//!     zoom (`Shift` = X only, `Alt` = Y only), `Cmd`/`Ctrl` + left-drag to box-zoom, and
+//!     double-click to reset.
+//!   - **Synchronized X-axis groups:** Link multiple 2D tiles with [`SingleChart::with_linked_x_group`]
+//!     so X-panning, X-zooming, box-zooming, resets, and vertical hover crosshairs stay aligned.
+//!   - **Rotated Y-axis labels & configurable margins:** Y-axis descriptions are rendered rotated
+//!     −90° directly on the `iced` canvas, and label margins can be tuned per chart with
+//!     [`SingleChart::with_y_label_area_size`] and [`SingleChart::with_x_label_area_size`].
+//! - **Interactive 3D charts ([`Chart3D`]):** Back-to-front painter-sorted 3D scatter plots and
+//!   3D polylines with built-in per-tile mouse interaction (left-drag to rotate, right/middle/
+//!   `Shift`+left-drag to pan in camera screen space, scroll wheel to zoom with 3D box clipping,
+//!   double-click to reset) plus programmatic camera controls on [`MultiChart`].
+//! - **GPU-accelerated images ([`RawImage`]):** Zero-copy `bytes::Bytes` RGBA8 upload with validated
+//!   buffer dimensions via [`RawImage::try_new`] and [`expected_rgb_len`].
+//! - **Light & dark themes ([`ChartTheme`]):** Built-in [`ChartTheme::light`] and [`ChartTheme::dark`]
+//!   palettes or custom RGB styling across all tile types.
+//!
+//! # Architecture Overview
+//!
+//! Internally, the crate separates pure data/math from rendering and widget orchestration:
+//!
+//! - **Data model (`model`):** Public builders and containers ([`SingleChart`], [`Chart3D`],
+//!   [`Series`], [`Series3D`], [`PointData`], [`Point3D`], [`RawImage`], [`GridItem`]).
+//! - **Layout & bounds (`layout`):** Auto-grid sizing, linear/logarithmic axis padding,
+//!   error-bar-aware bounds resolution, 2D/3D polyline clipping, and nearest-point snapping.
+//! - **Rendering (`render_2d`, `render_3d`, `overlay_2d`):** Plotters-backed 2D/3D chart drawing,
+//!   clipped vertical error bars, and the lightweight `iced` canvas hover/box-zoom overlay.
+//! - **Widget & runner (`multi_chart`, `runner`):** [`MultiChart`] per-tile cache management,
+//!   reactive 2D/3D canvas interaction overlays, and the [`run_static`] standalone window helper.
+//!
+//! # Examples
+//!
+//! ## 1. 2D Chart with Error Bars and Custom Y-Margin
 //!
 //! ```
 //! use cartesius::{ChartTheme, GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
 //!
-//! let mut series = Series::new(
-//!     "sin(x)",
-//!     SeriesStyle::Line {
-//!         width: 2,
-//!         color: Some([0, 120, 255]),
+//! let measurements = Series::new(
+//!     "Measured (±1σ)",
+//!     SeriesStyle::Scatter {
+//!         radius: 3,
+//!         filled: true,
+//!         color: Some([30, 136, 229]),
 //!     },
 //! )
-//! .with_window(200);
+//! .with_points([
+//!     PointData::new(0.0, 100.0).with_y_err(10.0),
+//!     PointData::new(1.0, 62.0).with_y_err(8.0),
+//!     PointData::new(2.0, 35.0).with_y_err(6.0),
+//! ]);
 //!
-//! for i in 0..50 {
-//!     let x = i as f32 * 0.1;
-//!     series.push_point(PointData::new(x, x.sin()));
-//! }
-//!
-//! let chart = SingleChart::new("Sine Wave")
-//!     .add_series(series)
-//!     .x_label("x")
-//!     .y_label("sin(x)");
+//! let chart = SingleChart::new("Decay Curve")
+//!     .add_series(measurements)
+//!     .x_label("Time (min)")
+//!     .y_label("Counts / min")
+//!     .with_y_label_area_size(72);
 //!
 //! let grid = MultiChart::new(vec![GridItem::from(chart)]).with_theme(ChartTheme::light());
 //! assert_eq!(grid.len(), 1);
 //! ```
+//!
+//! ## 2. Live Updates in an `iced` Application
+//!
+//! ```
+//! use cartesius::{CartesiusError, GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
+//!
+//! fn append_sample(grid: &mut MultiChart, x: f32, y: f32) -> Result<(), CartesiusError> {
+//!     // Invalidates only tile 0's canvas cache; sibling tiles remain cached.
+//!     grid.push_to_series(0, 0, PointData::new(x, y))
+//! }
+//!
+//! let series = Series::new(
+//!     "signal",
+//!     SeriesStyle::Line {
+//!         width: 2,
+//!         color: None,
+//!     },
+//! )
+//! .with_window(200);
+//!
+//! let mut grid = MultiChart::new(vec![GridItem::from(
+//!     SingleChart::new("Live Signal").add_series(series),
+//! )]);
+//! append_sample(&mut grid, 0.0, 1.0).expect("tile 0 and series 0 exist");
+//! assert_eq!(grid.tile_cache_generation(0), Some(1));
+//! ```
+//!
+//! ## 3. Standalone Interactive 3D Window
+//!
+//! ```no_run
+//! use cartesius::{Chart3D, GridItem, MultiChart, Point3D, Series3D, SeriesStyle, run_static};
+//!
+//! fn main() -> iced::Result {
+//!     let mut helix = Series3D::new(
+//!         "3D Helix",
+//!         SeriesStyle::Scatter {
+//!             radius: 4,
+//!             filled: true,
+//!             color: None,
+//!         },
+//!     );
+//!     for i in 0..100 {
+//!         let t = i as f32 * 0.2;
+//!         helix.push_point(Point3D::new(t.cos(), t.sin(), t));
+//!     }
+//!
+//!     let chart = Chart3D::new("Interactive 3D Helix")
+//!         .add_series(helix)
+//!         .labels("X", "Y", "Z");
+//!
+//!     run_static("Cartesius 3D", MultiChart::new(vec![GridItem::from(chart)]))
+//! }
+//! ```
 
 #![warn(missing_docs)]
 
+// --- Internal modules -------------------------------------------------------
+
+/// Typed error enum returned by fallible constructors and mutators.
 mod error;
+/// Grid sizing, linear/log bounds calculation, clipping, and nearest-point snapping.
 mod layout;
+/// Public 2D/3D chart, series, point, and raw image data structures.
 mod model;
+/// Per-tile cached grid widget and interactive 2D/3D canvas overlays.
 mod multi_chart;
+/// Lightweight 2D hover crosshair, snap marker, tooltip, and box-zoom overlay renderer.
 mod overlay_2d;
+/// 2D Cartesian chart and clipped vertical error-bar renderer.
 mod render_2d;
+/// Depth-sorted 3D Cartesian chart renderer.
 mod render_3d;
+/// Convenience helper for displaying a static `MultiChart` in a standalone `iced` window.
 mod runner;
+/// Configurable light, dark, and custom RGB color themes.
 mod theme;
 
+// --- Public API re-exports --------------------------------------------------
+
+/// Typed error enum for invalid bounds, image dimensions, or out-of-range tile/series indices.
 pub use error::CartesiusError;
+
+/// Core 2D/3D chart, series, point, and raw RGB8 image data types.
 pub use model::{
     Chart3D, GridItem, Point3D, PointData, RawImage, Series, Series3D, SeriesStyle, SingleChart,
     expected_rgb_len,
 };
+
+/// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.
 pub use multi_chart::MultiChart;
+
+/// Standalone `iced` window launcher for displaying a static (yet mouse-interactive) [`MultiChart`].
 pub use runner::run_static;
+
+/// Color palette configuration for backgrounds, axes, gridlines, and legends.
 pub use theme::ChartTheme;

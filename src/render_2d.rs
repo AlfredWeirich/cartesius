@@ -174,9 +174,147 @@ fn resolve_series_color(style: SeriesStyle, idx: usize) -> RGBColor {
     RGBColor(r, g, b)
 }
 
+const ERROR_BAR_CAP_HALF_PX: i32 = 3;
+
+/// Clipped vertical error bar geometry in data coordinates ready for linear or logarithmic
+/// rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClippedErrorBar {
+    x: f32,
+    y_lo: f32,
+    y_hi: f32,
+    draw_low_cap: bool,
+    draw_high_cap: bool,
+}
+
+/// Clips a symmetric vertical error bar (`y ± err`) against the visible 2D plot `bounds`,
+/// preserving logarithmic-axis positivity (`> 0.0`) and suppressing end caps on clipped ends.
+#[must_use]
+fn clip_vertical_error_bar(
+    x: f32,
+    y: f32,
+    err: f32,
+    bounds: (f32, f32, f32, f32),
+    log_x: bool,
+    log_y: bool,
+) -> Option<ClippedErrorBar> {
+    let (xmin, xmax, ymin, ymax) = bounds;
+    if !x.is_finite() || !y.is_finite() || !err.is_finite() || err <= 0.0 {
+        return None;
+    }
+    if (log_x && x <= 0.0) || x < xmin || x > xmax {
+        return None;
+    }
+    if log_y && (ymin <= 0.0 || ymax <= 0.0) {
+        return None;
+    }
+
+    let raw_lo = y - err;
+    let raw_hi = y + err;
+    if !raw_hi.is_finite() || (log_y && raw_hi <= 0.0) {
+        return None;
+    }
+    if raw_hi < ymin {
+        return None;
+    }
+
+    let low_below_log_domain = log_y && raw_lo <= 0.0;
+    if !low_below_log_domain && (!raw_lo.is_finite() || raw_lo > ymax) {
+        return None;
+    }
+
+    let y_lo = if low_below_log_domain {
+        ymin
+    } else {
+        raw_lo.clamp(ymin, ymax)
+    };
+    let y_hi = raw_hi.clamp(ymin, ymax);
+    if y_lo > y_hi {
+        return None;
+    }
+
+    Some(ClippedErrorBar {
+        x,
+        y_lo,
+        y_hi,
+        draw_low_cap: !low_below_log_domain && raw_lo >= ymin && raw_lo <= ymax,
+        draw_high_cap: raw_hi >= ymin && raw_hi <= ymax,
+    })
+}
+
+/// Draws viewport-clipped vertical error bars (`y ± y_err`) with horizontal end caps for all
+/// points in `series` that specify a valid positive `y_err`, without drawing an extra midpoint
+/// marker or polluting the legend.
+fn draw_vertical_error_bars<DB, CTX>(
+    chart: &mut ChartContext<DB, CTX>,
+    series: &Series,
+    default_color: RGBColor,
+    bounds: (f32, f32, f32, f32),
+    log_x: bool,
+    log_y: bool,
+) where
+    DB: DrawingBackend,
+    CTX: CoordTranslate,
+    CTX::From: From<(f32, f32)> + Clone + 'static,
+{
+    if !series.points().iter().any(|p| p.y_err.is_some()) {
+        return;
+    }
+
+    let bars: Vec<(ClippedErrorBar, ShapeStyle)> = series
+        .points()
+        .iter()
+        .filter_map(|p| {
+            let err = p.y_err?;
+            let bar = clip_vertical_error_bar(p.x, p.y, err, bounds, log_x, log_y)?;
+            let color = p
+                .color
+                .map(|c| RGBColor(c[0], c[1], c[2]))
+                .unwrap_or(default_color);
+            let style = ShapeStyle::from(&color).stroke_width(1);
+            Some((bar, style))
+        })
+        .collect();
+
+    if bars.is_empty() {
+        return;
+    }
+
+    if let Err(err) = chart.draw_series(bars.iter().map(|(bar, style)| {
+        let lo: CTX::From = (bar.x, bar.y_lo).into();
+        let hi: CTX::From = (bar.x, bar.y_hi).into();
+        PathElement::new([lo, hi], *style)
+    })) {
+        tracing::warn!(?err, "failed to draw 2D vertical error bar stems");
+    }
+
+    if let Err(err) = chart.draw_series(bars.iter().flat_map(|(bar, style)| {
+        let low_cap = bar.draw_low_cap.then(|| {
+            let c: CTX::From = (bar.x, bar.y_lo).into();
+            EmptyElement::at(c)
+                + PathElement::new(
+                    [(-ERROR_BAR_CAP_HALF_PX, 0), (ERROR_BAR_CAP_HALF_PX, 0)],
+                    *style,
+                )
+        });
+        let high_cap = bar.draw_high_cap.then(|| {
+            let c: CTX::From = (bar.x, bar.y_hi).into();
+            EmptyElement::at(c)
+                + PathElement::new(
+                    [(-ERROR_BAR_CAP_HALF_PX, 0), (ERROR_BAR_CAP_HALF_PX, 0)],
+                    *style,
+                )
+        });
+        low_cap.into_iter().chain(high_cap)
+    })) {
+        tracing::warn!(?err, "failed to draw 2D vertical error bar caps");
+    }
+}
+
 /// Draws a single 2D [`Series`] (line or scatter) into `chart`, clipping polylines against
-/// `bounds`, filtering non-finite and invalid logarithmic values, and attaching a legend entry
-/// whenever `series.label` is non-empty.
+/// `bounds`, filtering non-finite and invalid logarithmic values, rendering any per-point
+/// vertical error bars underneath the series, and attaching a legend entry whenever
+/// `series.label` is non-empty.
 fn draw_series_impl<DB, CTX>(
     chart: &mut ChartContext<DB, CTX>,
     series: &Series,
@@ -190,6 +328,8 @@ fn draw_series_impl<DB, CTX>(
     CTX::From: From<(f32, f32)> + Clone + 'static,
 {
     let (xmin, xmax, ymin, ymax) = bounds;
+
+    draw_vertical_error_bars(chart, series, default_color, bounds, log_x, log_y);
 
     match series.style {
         SeriesStyle::Line { width, .. } => {
@@ -281,5 +421,132 @@ fn draw_series_impl<DB, CTX>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PointData;
+
+    #[test]
+    fn clip_vertical_error_bar_handles_linear_log_and_viewport_clipping() {
+        let bounds = (0.0, 10.0, 0.0, 100.0);
+
+        // Fully visible linear error bar keeps both caps
+        let bar = clip_vertical_error_bar(5.0, 50.0, 10.0, bounds, false, false).expect("visible");
+        assert_eq!(bar.y_lo, 40.0);
+        assert_eq!(bar.y_hi, 60.0);
+        assert!(bar.draw_low_cap && bar.draw_high_cap);
+
+        // Clipped at top suppresses upper cap only
+        let top_clipped =
+            clip_vertical_error_bar(5.0, 95.0, 20.0, bounds, false, false).expect("top clipped");
+        assert_eq!(top_clipped.y_lo, 75.0);
+        assert_eq!(top_clipped.y_hi, 100.0);
+        assert!(top_clipped.draw_low_cap);
+        assert!(!top_clipped.draw_high_cap);
+
+        // Point above viewport whose error bar extends back into viewport is still drawn
+        let overhanging =
+            clip_vertical_error_bar(5.0, 110.0, 25.0, bounds, false, false).expect("overhanging");
+        assert_eq!(overhanging.y_lo, 85.0);
+        assert_eq!(overhanging.y_hi, 100.0);
+        assert!(overhanging.draw_low_cap);
+        assert!(!overhanging.draw_high_cap);
+
+        // Completely outside viewport or invalid error is rejected
+        assert!(clip_vertical_error_bar(5.0, 130.0, 10.0, bounds, false, false).is_none());
+        assert!(clip_vertical_error_bar(12.0, 50.0, 10.0, bounds, false, false).is_none());
+        assert!(clip_vertical_error_bar(5.0, 50.0, 0.0, bounds, false, false).is_none());
+        assert!(clip_vertical_error_bar(5.0, 50.0, -5.0, bounds, false, false).is_none());
+        assert!(clip_vertical_error_bar(5.0, 50.0, f32::NAN, bounds, false, false).is_none());
+
+        // Logarithmic Y axis clamps y - err <= 0.0 to ymin and suppresses bottom cap
+        let log_bounds = (0.0, 10.0, 1.0, 1000.0);
+        let log_bar =
+            clip_vertical_error_bar(5.0, 5.0, 12.0, log_bounds, false, true).expect("log bar");
+        assert_eq!(log_bar.y_lo, 1.0);
+        assert_eq!(log_bar.y_hi, 17.0);
+        assert!(!log_bar.draw_low_cap);
+        assert!(log_bar.draw_high_cap);
+    }
+
+    #[test]
+    fn draw_single_chart_renders_error_bars_on_linear_and_log_charts() {
+        let theme = ChartTheme::light();
+
+        // Linear scatter + line with error bars under zoom
+        let scatter = Series::new(
+            "Measured",
+            SeriesStyle::Scatter {
+                radius: 3,
+                filled: true,
+                color: Some([200, 40, 40]),
+            },
+        )
+        .with_points([
+            PointData::new(1.0, 10.0).with_y_err(3.0),
+            PointData::new(2.0, 20.0).with_y_err(15.0).with_color(235, 125, 20),
+            PointData::new(3.0, 5.0).with_y_err(8.0),
+        ]);
+        let line = Series::new(
+            "Curve",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([30, 120, 220]),
+            },
+        )
+        .with_points([
+            PointData::new(1.0, 11.0).with_y_err(1.5),
+            PointData::new(2.0, 18.0).with_y_err(2.0),
+            PointData::new(3.0, 7.0).with_y_err(1.0),
+        ]);
+
+        let linear_chart = SingleChart::new("Error Bars Linear")
+            .add_series(scatter.clone())
+            .add_series(line);
+        let mut buf_linear = vec![255u8; 320 * 240 * 3];
+        {
+            let root =
+                BitMapBackend::with_buffer(&mut buf_linear, (320, 240)).into_drawing_area();
+            draw_single_chart(
+                &linear_chart,
+                View2DTransform {
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    zoom_x: 1.5,
+                    zoom_y: 2.0,
+                },
+                &root,
+                &theme,
+            );
+        }
+        assert!(
+            buf_linear
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|px| *px != [255, 255, 255]),
+            "expected non-blank linear chart pixels"
+        );
+
+        // Semi-log chart with y - err <= 0.0 renders cleanly without panic
+        let log_chart = SingleChart::new("Error Bars Semi-Log")
+            .add_series(scatter)
+            .log_scale(false, true);
+        let mut buf_log = vec![255u8; 320 * 240 * 3];
+        {
+            let root = BitMapBackend::with_buffer(&mut buf_log, (320, 240)).into_drawing_area();
+            draw_single_chart(&log_chart, View2DTransform::default(), &root, &theme);
+        }
+        assert!(
+            buf_log
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|px| *px != [255, 255, 255]),
+            "expected non-blank semi-log chart pixels"
+        );
     }
 }

@@ -96,7 +96,7 @@ pub(crate) fn draw_2d_overlay(
                 } else {
                     Some(m.series_label.as_str())
                 };
-                let line2 = format!("x: {}   y: {}", format_coord(m.x), format_coord(m.y));
+                let line2 = format_point_coords(m.x, m.y, m.y_err);
                 draw_tooltip(
                     frame,
                     Point::new(m.screen_x, m.screen_y),
@@ -133,7 +133,7 @@ pub(crate) fn draw_2d_overlay(
                 } else {
                     Some(m.series_label.as_str())
                 };
-                let line2 = format!("x: {}   y: {}", format_coord(m.x), format_coord(m.y));
+                let line2 = format_point_coords(m.x, m.y, m.y_err);
                 draw_tooltip(
                     frame,
                     Point::new(m.screen_x, m.screen_y),
@@ -171,8 +171,8 @@ fn draw_tooltip(
     let plot_y1 = plot_y0 + plot_h;
 
     let max_chars = header
-        .map_or(0, str::len)
-        .max(coords_line.len()) as f32;
+        .map_or(0, |s| s.chars().count())
+        .max(coords_line.chars().count()) as f32;
     let box_w = (max_chars * 7.2 + 16.0).max(96.0);
     let box_h = if header.is_some() { 40.0 } else { 24.0 };
     let offset = 12.0;
@@ -234,6 +234,21 @@ fn draw_tooltip(
     }
 }
 
+/// Formats a snapped 2D point's coordinates and optional vertical uncertainty (`± y_err`) for
+/// tooltip display.
+#[must_use]
+pub(crate) fn format_point_coords(x: f32, y: f32, y_err: Option<f32>) -> String {
+    match y_err.filter(|e| e.is_finite() && *e > 0.0) {
+        Some(err) => format!(
+            "x: {}   y: {} \u{00b1} {}",
+            format_coord(x),
+            format_coord(y),
+            format_coord(err)
+        ),
+        None => format!("x: {}   y: {}", format_coord(x), format_coord(y)),
+    }
+}
+
 /// Formats a floating-point coordinate concisely for 2D tooltip display.
 #[must_use]
 pub(crate) fn format_coord(value: f32) -> String {
@@ -267,5 +282,17 @@ mod tests {
         assert_eq!(format_coord(42.0), "42");
         assert_eq!(format_coord(25_000.0), "2.50e4");
         assert_eq!(format_coord(0.00025), "2.50e-4");
+    }
+
+    #[test]
+    fn format_point_coords_includes_valid_y_err_only() {
+        assert_eq!(format_point_coords(2.0, 12.5, Some(0.45)), "x: 2   y: 12.5 ± 0.45");
+        assert_eq!(format_point_coords(2.0, 12.5, None), "x: 2   y: 12.5");
+        assert_eq!(format_point_coords(2.0, 12.5, Some(0.0)), "x: 2   y: 12.5");
+        assert_eq!(format_point_coords(2.0, 12.5, Some(-1.0)), "x: 2   y: 12.5");
+        assert_eq!(
+            format_point_coords(2.0, 12.5, Some(f32::NAN)),
+            "x: 2   y: 12.5"
+        );
     }
 }

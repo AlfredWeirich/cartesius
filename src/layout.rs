@@ -89,8 +89,27 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
                 has_x = true;
             }
             if need_y {
-                ymin = ymin.min(p.y);
-                ymax = ymax.max(p.y);
+                let err = p.y_err.filter(|e| e.is_finite() && *e > 0.0);
+                let y_lo = match err {
+                    Some(e) => {
+                        let low = p.y - e;
+                        if low.is_finite() && (!log_y || low > 0.0) {
+                            low
+                        } else {
+                            p.y
+                        }
+                    }
+                    None => p.y,
+                };
+                let y_hi = match err {
+                    Some(e) => {
+                        let high = p.y + e;
+                        if high.is_finite() { high } else { p.y }
+                    }
+                    None => p.y,
+                };
+                ymin = ymin.min(y_lo);
+                ymax = ymax.max(y_hi);
                 has_y = true;
             }
         }
@@ -371,6 +390,8 @@ pub(crate) struct NearestPointMatch {
     pub x: f32,
     /// Data Y coordinate of the snapped point.
     pub y: f32,
+    /// Optional validated positive symmetric Y uncertainty (`± y_err`) of the snapped point.
+    pub y_err: Option<f32>,
     /// Local tile X pixel coordinate of the snapped point.
     pub screen_x: f32,
     /// Local tile Y pixel coordinate of the snapped point.
@@ -427,6 +448,7 @@ pub(crate) fn find_nearest_point_2d(
                     series_label: series.label.clone(),
                     x: p.x,
                     y: p.y,
+                    y_err: p.y_err.filter(|e| e.is_finite() && *e > 0.0),
                     screen_x: sx,
                     screen_y: sy,
                     color: p.color.unwrap_or(series_rgb),
@@ -1101,5 +1123,91 @@ mod tests {
         )
         .expect("linked snap");
         assert!((linked.x - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bounds_for_chart_includes_error_bars_and_preserves_log_y_domain() {
+        let linear_series = Series::new(
+            "measured",
+            SeriesStyle::Scatter {
+                radius: 3,
+                filled: true,
+                color: None,
+            },
+        )
+        .with_points([
+            PointData::new(1.0, 10.0).with_y_err(4.0),
+            PointData::new(2.0, 20.0).with_y_err(15.0),
+            PointData::new(3.0, 15.0).with_y_err(f32::NAN),
+            PointData::new(4.0, 12.0).with_y_err(-50.0),
+        ]);
+        let linear_chart = SingleChart::new("Linear").add_series(linear_series);
+        let (_, (ymin, ymax)) = resolve_2d_bounds(&linear_chart);
+        // Raw Y bounds with valid errors are [min(6, 5), max(14, 35)] = [5, 35], padded 5% -> [3.5, 36.5]
+        assert!(ymin <= 5.0 && ymin > 3.0, "unexpected linear ymin: {ymin}");
+        assert!((35.0..38.0).contains(&ymax), "unexpected linear ymax: {ymax}");
+
+        // Semi-log Y where y - err <= 0.0 must NOT collapse pad_axis to (0.1, 10.0)
+        let log_series = Series::new(
+            "decay",
+            SeriesStyle::Scatter {
+                radius: 3,
+                filled: true,
+                color: None,
+            },
+        )
+        .with_points([
+            PointData::new(0.0, 500.0).with_y_err(40.0),
+            PointData::new(60.0, 5.0).with_y_err(10.0), // y - err = -5.0 <= 0.0
+        ]);
+        let log_chart = SingleChart::new("Semi-Log")
+            .add_series(log_series)
+            .log_scale(false, true);
+        let (_, (log_ymin, log_ymax)) = resolve_2d_bounds(&log_chart);
+        assert!(log_ymin > 0.0 && log_ymin <= 5.0, "unexpected log_ymin: {log_ymin}");
+        assert!(log_ymax >= 540.0, "unexpected log_ymax: {log_ymax}");
+
+        // Nearest-point match exposes validated positive y_err and filters invalid ones
+        let plot_rect = (0.0, 0.0, 100.0, 100.0);
+        let snap_chart = SingleChart::new("SnapErr")
+            .add_series(
+                Series::new(
+                    "s",
+                    SeriesStyle::Scatter {
+                        radius: 3,
+                        filled: true,
+                        color: None,
+                    },
+                )
+                .with_points([
+                    PointData::new(5.0, 5.0).with_y_err(1.25),
+                    PointData::new(9.0, 9.0).with_y_err(-2.0),
+                ]),
+            )
+            .try_with_x_range(0.0, 10.0)
+            .expect("x")
+            .try_with_y_range(0.0, 10.0)
+            .expect("y");
+        let m1 = find_nearest_point_2d(
+            &snap_chart,
+            View2DTransform::default(),
+            plot_rect,
+            50.0,
+            Some(50.0),
+            10.0,
+        )
+        .expect("snap valid err");
+        assert_eq!(m1.y_err, Some(1.25));
+
+        let m2 = find_nearest_point_2d(
+            &snap_chart,
+            View2DTransform::default(),
+            plot_rect,
+            90.0,
+            Some(10.0),
+            10.0,
+        )
+        .expect("snap invalid err");
+        assert_eq!(m2.y_err, None);
     }
 }

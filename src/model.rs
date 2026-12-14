@@ -133,14 +133,19 @@ pub struct PointData {
     pub x: f32,
     /// Vertical coordinate.
     pub y: f32,
-    /// Optional per-point RGB color override (used by scatter series).
+    /// Optional per-point RGB color override (used by scatter markers and error bars).
     pub color: Option<[u8; 3]>,
     /// Optional per-point marker radius override in pixels (used by scatter series).
     pub radius: Option<u32>,
+    /// Optional symmetric vertical uncertainty (`y ± y_err`) rendered as a vertical error bar.
+    ///
+    /// Non-finite or non-positive values (`<= 0.0`) are ignored during bounds computation,
+    /// rendering, and tooltip display.
+    pub y_err: Option<f32>,
 }
 
 impl PointData {
-    /// Creates a new 2D point without per-point style overrides.
+    /// Creates a new 2D point without per-point style overrides or error bars.
     #[must_use]
     pub fn new(x: f32, y: f32) -> Self {
         Self {
@@ -148,6 +153,7 @@ impl PointData {
             y,
             color: None,
             radius: None,
+            y_err: None,
         }
     }
 
@@ -162,6 +168,13 @@ impl PointData {
     #[must_use]
     pub fn with_radius(mut self, radius: u32) -> Self {
         self.radius = Some(radius);
+        self
+    }
+
+    /// Sets the symmetric vertical uncertainty (`y ± err`) rendered as a vertical error bar.
+    #[must_use]
+    pub fn with_y_err(mut self, err: f32) -> Self {
+        self.y_err = Some(err);
         self
     }
 }

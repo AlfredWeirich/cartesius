@@ -14,6 +14,7 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 - **GPU-accelerated images** – `GridItem::Image` uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required).
 - **Interactive depth-sorted 3D charts** – back-to-front painter's sorting for 3D scatter plots plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
 - **Light & dark themes** – configurable `ChartTheme` (`ChartTheme::light()`, `ChartTheme::dark()`, or custom RGB palettes) across 2D charts, 3D charts, and image tiles.
+- **Vertical error bars (`±σ`)** – `PointData::with_y_err(err)` renders viewport-clipped vertical uncertainty bars with end caps underneath both `Scatter` and `Line` series, includes them in linear and log-safe auto-scaling, and shows `y ± err` in the 2D hover tooltip.
 - **Logarithmic & manual axes** – supports linear and logarithmic X/Y scaling with safe multiplicative padding, custom log tick key points, and validated axis bounds.
 - **Sliding-window series** – both `Series` (2D) and `Series3D` (3D) support bounded `VecDeque` windows for live streaming data.
 - **Cache-aware typed API** – read-only getters (`chart`, `chart3d`, `image`) and cache-invalidating mutators returning `Result<_, CartesiusError>`.
@@ -118,7 +119,8 @@ fn view_grid<'a, Message: 'a>(grid: &'a MultiChart) -> Element<'a, Message> {
 
 Every `SingleChart` tile is **interactive out of the box** — including inside `run_static` and on logarithmic axes — using a dedicated lightweight overlay layer so hover movement never forces Plotters to redraw the cached chart:
 
-- **Hover crosshair & nearest-point tooltip:** Hover inside any 2D chart tile to display a crosshair, snap to the nearest visible data point with a high-contrast marker ring, and read formatted `(x, y)` values and series labels in an auto-positioned tooltip (toggleable via `SingleChart::with_crosshair(bool)` or `MultiChart::set_all_crosshair(bool)`).
+- **Hover crosshair & nearest-point tooltip:** Hover inside any 2D chart tile to display a crosshair, snap to the nearest visible data point with a high-contrast marker ring, and read formatted `(x, y)` values (including `± y_err` when error bars are attached) and series labels in an auto-positioned tooltip (toggleable via `SingleChart::with_crosshair(bool)` or `MultiChart::set_all_crosshair(bool)`).
+- **Vertical error bars (`PointData::with_y_err`):** Attach a positive symmetric uncertainty `y ± err` to any `PointData` sample. Error bars are drawn underneath both `Scatter` and `Line` series without duplicate legend entries, respect per-point colors, clip cleanly to the zoomed/panned viewport (and log-Y positive domain), and are accounted for in auto-scaled Y bounds.
 - **Pan / move (left-, right-, or middle-click + drag):** Drag inside any 2D chart tile to pan the viewport (`Grab` / `Grabbing` cursor). Logarithmic axes pan smoothly in log10 space without ever crossing zero.
 - **Box zoom (`Cmd`/`Ctrl` + left-click + drag):** Sweep a selection rectangle (`Crosshair` cursor) to zoom directly onto that region.
 - **Cursor-centered scroll-wheel zoom:** Scroll to zoom both axes (`0.1×..=100.0×`) around the data point under the cursor. Hold **`Shift`** while scrolling to zoom only the X axis, or **`Alt`** (`Option`) to zoom only the Y axis.
@@ -174,6 +176,7 @@ fn main() -> iced::Result {
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example error_bars
 cargo run --example inspect_2d
 cargo run --example simplest
 cargo run --example hybrid
@@ -189,7 +192,7 @@ cargo run --example scatter3d_rotate
 | Type | Purpose |
 | :--- | :--- |
 | `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
-| `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color and pixel radius. |
+| `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
 | `SeriesStyle` | `Line { width, color }` or `Scatter { radius, filled, color }`. |
 | `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`). |
 | `SingleChart` | 2D Cartesian chart with title, axis labels, linear/log axes, and manual or auto-scaled bounds. |

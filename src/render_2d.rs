@@ -102,11 +102,26 @@ macro_rules! with_chart_ctx {
 
 /// Renders a single 2D chart into `area` using `view` and `theme` without panicking on backend
 /// or bounds errors.
+///
+/// Delegates to [`draw_single_chart_with_options`] with `include_native_y_desc = false` because
+/// the `iced` canvas tile renders its rotated Y-axis label directly on the cached `iced` frame.
 pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     single_chart: &SingleChart,
     view: View2DTransform,
     area: &DrawingArea<DB, Shift>,
     theme: &ChartTheme,
+) {
+    draw_single_chart_with_options(single_chart, view, area, theme, false);
+}
+
+/// Renders a single 2D chart into `area`, optionally delegating `y_axis_label` to `plotters`'
+/// `mesh.y_desc(...)` when the target backend (such as `SVGBackend`) natively supports rotated text.
+pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
+    single_chart: &SingleChart,
+    view: View2DTransform,
+    area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
+    include_native_y_desc: bool,
 ) {
     if let Some(bg) = theme.background_rgb()
         && let Err(err) = area.fill(&bg)
@@ -139,9 +154,11 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
             if let Some(x_lab) = &single_chart.x_axis_label {
                 mesh.x_desc(x_lab);
             }
-            // Note: `y_axis_label` is rendered rotated -90° directly on the `iced` canvas frame
-            // in `Tile2DView::draw` because `plotters-iced2` does not apply `FontTransform`
-            // text rotation.
+            if include_native_y_desc
+                && let Some(y_lab) = &single_chart.y_axis_label
+            {
+                mesh.y_desc(y_lab);
+            }
 
             if let Err(err) = mesh
                 .axis_style(fg)

@@ -3,8 +3,15 @@
 //! and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 //!
 //! `cartesius` arranges interactive 2D charts, interactive depth-sorted 3D charts, and
-//! GPU-accelerated raw RGB8 images into an automatic near-square grid ([`MultiChart`]) that embeds
-//! directly into any `iced` view — or launches standalone via [`run_static`].
+//! GPU-accelerated raw RGB8 images into an automatic near-square grid ([`MultiChart`]) that:
+//!
+//! - embeds directly into any `iced` view ([`MultiChart::to_element`]),
+//! - launches in a blocking standalone window ([`run_static`]),
+//! - opens **multiple non-modal native `iced` windows** concurrently from a worker thread
+//!   ([`run_session`] + [`SessionHandle`]), or
+//! - opens **non-blockingly in the system web browser** as a single self-contained interactive
+//!   HTML/SVG document ([`MultiChart::show_in_browser`], [`MultiChart::save_html`],
+//!   [`MultiChart::to_html`]).
 //!
 //! # Key Features
 //!
@@ -141,6 +148,8 @@
 
 /// Typed error enum returned by fallible constructors and mutators.
 mod error;
+/// Self-contained interactive HTML/SVG export and non-blocking browser launcher.
+mod html;
 /// Grid sizing, linear/log bounds calculation, clipping, and nearest-point snapping.
 mod layout;
 /// Public 2D/3D chart, series, point, and raw image data structures.
@@ -155,6 +164,8 @@ mod render_2d;
 mod render_3d;
 /// Convenience helper for displaying a static `MultiChart` in a standalone `iced` window.
 mod runner;
+/// Non-modal multi-window `iced` plot session (`iced::daemon` + bounded worker bridge).
+mod session;
 /// Configurable light, dark, and custom RGB color themes.
 mod theme;
 
@@ -174,6 +185,9 @@ pub use multi_chart::MultiChart;
 
 /// Standalone `iced` window launcher for displaying a static (yet mouse-interactive) [`MultiChart`].
 pub use runner::run_static;
+
+/// Non-modal multi-window `iced` session runner, worker handle, window ID, and closed-session error.
+pub use session::{SessionClosedError, SessionHandle, SessionWindowId, run_session};
 
 /// Color palette configuration for backgrounds, axes, gridlines, and legends.
 pub use theme::ChartTheme;

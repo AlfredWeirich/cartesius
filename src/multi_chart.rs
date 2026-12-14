@@ -34,6 +34,7 @@ use plotters::prelude::*;
 use plotters_iced2::{Chart, ChartWidget, DrawingArea};
 
 use crate::error::CartesiusError;
+use crate::html::{HtmlTileInput, open_html_in_browser, render_multi_chart_html, write_html_file};
 use crate::layout::{
     View2DTransform, apply_box_zoom_2d, calculate_grid, resolve_2d_bounds_with_view,
     screen_frac_to_data, sync_x_view_from_range,
@@ -1047,6 +1048,17 @@ impl<Message> canvas::Program<Message> for Tile3DOverlay<'_> {
     }
 }
 
+/// Thread-safe data snapshot of a [`MultiChart`] without GPU handles or `RefCell`-backed canvas
+/// caches, used to transfer chart definitions cleanly from worker threads to the UI thread in
+/// [`crate::run_session`].
+#[derive(Clone, Debug)]
+pub(crate) struct MultiChartSpec {
+    pub items: Vec<GridItem>,
+    pub space_x: u32,
+    pub space_y: u32,
+    pub theme: ChartTheme,
+}
+
 /// A grid container of 2D charts, interactive 3D charts, and GPU-rendered RGB8 images.
 ///
 /// Each tile maintains its own [`iced::widget::canvas::Cache`] (or GPU texture handle for images),
@@ -1755,6 +1767,85 @@ impl MultiChart {
         }
 
         grid.into()
+    }
+
+    /// Converts this [`MultiChart`] into a pure-data [`MultiChartSpec`] suitable for cross-thread
+    /// transfer without carrying `RefCell`-backed canvas caches across threads.
+    pub(crate) fn into_spec(self) -> MultiChartSpec {
+        MultiChartSpec {
+            items: self.tiles.into_iter().map(|t| t.item).collect(),
+            space_x: self.space_x,
+            space_y: self.space_y,
+            theme: self.theme,
+        }
+    }
+
+    /// Reconstructs a [`MultiChart`] with fresh per-tile caches on the UI thread from `spec`.
+    pub(crate) fn from_spec(spec: MultiChartSpec) -> Self {
+        Self::new(spec.items)
+            .with_x_space(spec.space_x)
+            .with_y_space(spec.space_y)
+            .with_theme(spec.theme)
+    }
+
+    /// Renders the entire grid (2D charts, interactive 3D charts, and raw RGB8 images) into a
+    /// single self-contained, interactive HTML5 document string with zero external network or CDN
+    /// dependencies.
+    ///
+    /// - **2D charts:** Exported as vector `<svg>` graphics with interactive hover crosshairs,
+    ///   nearest-point snapping, `y ± σ` tooltips, and `linked_x_group` synchronization.
+    /// - **3D charts:** Exported as interactive `<canvas>` views supporting left-drag rotation,
+    ///   right/`Shift`-drag panning, scroll-wheel zoom, and double-click reset.
+    /// - **Images:** Embedded losslessly as Base64 RGB8 data rendered onto `<canvas>`.
+    ///
+    /// Any active 2D pan/zoom or 3D camera adjustments on this `MultiChart` are preserved in the
+    /// exported view.
+    #[must_use]
+    pub fn to_html(&self, title: impl AsRef<str>) -> String {
+        let tile_inputs: Vec<HtmlTileInput<'_>> = self
+            .tiles
+            .iter()
+            .map(|t| HtmlTileInput {
+                item: &t.item,
+                view_2d: t.view_2d.get(),
+                camera_3d: t.effective_3d_render_camera(),
+            })
+            .collect();
+        render_multi_chart_html(
+            title.as_ref(),
+            &tile_inputs,
+            self.space_x,
+            self.space_y,
+            self.theme,
+        )
+    }
+
+    /// Saves a self-contained interactive HTML5 representation of this grid (see [`Self::to_html`])
+    /// to `path`, creating parent directories if necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`std::io::Error`] encountered while creating directories or writing `path`.
+    pub fn save_html(
+        &self,
+        title: impl AsRef<str>,
+        path: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
+        let html = self.to_html(title);
+        write_html_file(path, &html)
+    }
+
+    /// Writes a self-contained interactive HTML5 file into the OS temporary directory, opens it
+    /// **non-blockingly** in the system's default web browser, and immediately returns the written
+    /// [`std::path::PathBuf`] so calling code can continue executing without waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`std::io::Error`] encountered while writing the temporary HTML file or
+    /// spawning the platform browser launcher (`open`, `xdg-open`, or `cmd /C start`).
+    pub fn show_in_browser(&self, title: impl AsRef<str>) -> std::io::Result<std::path::PathBuf> {
+        let html = self.to_html(title);
+        open_html_in_browser(&html)
     }
 
     fn tile_element<'a, Message: 'a>(&'a self, tile_idx: usize) -> Element<'a, Message> {

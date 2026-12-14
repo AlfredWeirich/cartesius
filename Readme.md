@@ -18,6 +18,8 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 - **Logarithmic & manual axes** – supports linear and logarithmic X/Y scaling with safe multiplicative padding, custom log tick key points, and validated axis bounds.
 - **Sliding-window series** – both `Series` (2D) and `Series3D` (3D) support bounded `VecDeque` windows for live streaming data.
 - **Cache-aware typed API** – read-only getters (`chart`, `chart3d`, `image`) and cache-invalidating mutators returning `Result<_, CartesiusError>`.
+- **Non-blocking browser export** – `MultiChart::show_in_browser`, `save_html`, and `to_html` export a single self-contained HTML5/SVG file (with 2D hover crosshairs, `y ± σ` tooltips, linked-X sync, interactive 3D `<canvas>` rotation/zoom, and lossless Base64 `RawImage` rendering) with zero CDN/network dependencies and without blocking `main()`.
+- **Non-modal native multi-windows** – `cartesius::run_session` runs an `iced::daemon` on the main thread while your computation runs concurrently on a worker thread, opening multiple independent native `iced` plot windows and streaming live updates via `SessionHandle`.
 
 ---
 
@@ -171,11 +173,89 @@ fn main() -> iced::Result {
 
 ---
 
+## Non-Modal Windows & Browser Export
+
+### 1. Open in Browser (Non-Blocking from any `fn main()`)
+
+Export any `MultiChart` (2D charts, interactive 3D charts, and `RawImage` tiles) into a single standalone `.html` file (zero external CDN dependencies) and launch it in the system default web browser without blocking your program:
+
+```rust
+use cartesius::{GridItem, MultiChart, PointData, Series, SeriesStyle, SingleChart};
+
+fn main() -> std::io::Result<()> {
+    let series = Series::new(
+        "Counts (±1σ)",
+        SeriesStyle::Scatter {
+            radius: 3,
+            filled: true,
+            color: None,
+        },
+    )
+    .with_points([
+        PointData::new(0.0, 100.0).with_y_err(10.0),
+        PointData::new(5.0, 55.0).with_y_err(7.5),
+    ]);
+
+    let grid = MultiChart::new(vec![GridItem::from(
+        SingleChart::new("Decay Report")
+            .add_series(series)
+            .x_label("Time (min)")
+            .y_label("Counts")
+            .with_y_label_area_size(70),
+    )]);
+
+    // Opens the default browser in the background and returns immediately:
+    let html_path = grid.show_in_browser("Decay Report")?;
+    println!("Opened interactive report at {}, continuing main()...", html_path.display());
+
+    // Or save directly to a chosen path / generate an HTML string:
+    // grid.save_html("Decay Report", "report.html")?;
+    // let html: String = grid.to_html("Decay Report");
+    Ok(())
+}
+```
+
+### 2. Non-Modal Native `iced` Multi-Windows (`run_session`)
+
+On macOS and cross-platform `winit` targets, native GUI event loops must run on the OS main thread. `cartesius::run_session` runs a silent `iced::daemon` on the main thread and executes your computation on a worker thread so `session.show(...)` opens native `iced` windows **without blocking** and supports live updates via `session.update(...)`:
+
+```rust
+use cartesius::{GridItem, MultiChart, PointData, SingleChart, run_session};
+
+fn main() -> iced::Result {
+    run_session(|session| {
+        let win1 = session
+            .show(
+                "Window 1 (Non-Modal)",
+                MultiChart::new(vec![GridItem::from(SingleChart::new("Live Fit"))]),
+            )
+            .expect("session active");
+
+        // Continues immediately and can open additional windows side-by-side:
+        let _win2 = session
+            .show(
+                "Window 2 (Side-by-Side)",
+                MultiChart::new(vec![GridItem::from(SingleChart::new("Residuals"))]),
+            )
+            .expect("session active");
+
+        // Push live mutations to an open window from the worker thread:
+        let _ = session.update(win1, |grid| {
+            let _ = grid.push_to_series(0, 0, PointData::new(1.0, 42.0));
+        });
+    })
+}
+```
+
+---
+
 ## Running the Examples
 
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example browser_export
+cargo run --example nonmodal_session
 cargo run --example error_bars
 cargo run --example inspect_2d
 cargo run --example simplest
@@ -195,11 +275,13 @@ cargo run --example scatter3d_rotate
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
 | `SeriesStyle` | `Line { width, color }` or `Scatter { radius, filled, color }`. |
 | `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`). |
-| `SingleChart` | 2D Cartesian chart with title, axis labels, linear/log axes, and manual or auto-scaled bounds. |
+| `SingleChart` | 2D Cartesian chart with title, axis labels, rotated −90° Y-axis label, configurable margins (`with_y_label_area_size`, `with_x_label_area_size`), linear/log axes, linked X-axis groups, and manual or auto-scaled bounds. |
 | `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers, and local mouse drag/zoom. |
 | `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |
-| `MultiChart` | Auto-layout grid widget with per-tile caches, theme support, read-only getters, closure mutators (`update_chart`, `update_chart3d`, `update_image`), series/image update helpers, `rotate_3d`, `rotate_all_3d`, and `reset_3d_view`. |
+| `MultiChart` | Auto-layout grid widget with per-tile caches, theme support, read-only getters, closure mutators (`update_chart`, `update_chart3d`, `update_image`), series/image update helpers, 2D/3D camera helpers, and HTML/browser export (`to_html`, `save_html`, `show_in_browser`). |
+| `run_static` | Blocking standalone single-window `iced` launcher (with built-in 2D/3D mouse interaction). |
+| `run_session` / `SessionHandle` | Non-modal multi-window `iced` session runner allowing worker threads to open, update, and close native plot windows concurrently (`SessionWindowId`, `SessionClosedError`). |
 | `CartesiusError` | Typed error enum returned by fallible constructors and mutators. |
 
 ---

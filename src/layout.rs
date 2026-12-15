@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Chart3D, Point3D, PointData, SingleChart};
+use crate::model::{Chart3D, Point3D, PointData, Series, SeriesStyle, SingleChart};
 
 /// A `(min, max)` coordinate interval for a single axis.
 pub(crate) type AxisBounds = (f32, f32);
@@ -77,11 +77,52 @@ pub(crate) fn pad_axis(min: f32, max: f32, is_log: bool) -> (f32, f32) {
     }
 }
 
-/// Computes auto-scaled bounds for a 2D chart, respecting logarithmic axes and vertical error bars.
+/// Infers the X-axis bar width (in data units) for a [`SeriesStyle::Bars`] series.
+///
+/// Uses the explicit `bar_width` when finite and strictly positive; otherwise computes `0.8` times
+/// the minimum positive horizontal spacing between sorted finite points, falling back to `0.8`
+/// when fewer than two distinct X positions are present.
+#[must_use]
+pub(crate) fn infer_bar_width(series: &Series) -> f32 {
+    if let SeriesStyle::Bars {
+        bar_width: Some(w), ..
+    } = series.style
+        && w.is_finite()
+        && w > 0.0
+    {
+        return w;
+    }
+
+    let mut xs: Vec<f32> = series
+        .points()
+        .iter()
+        .filter_map(|p| p.x.is_finite().then_some(p.x))
+        .collect();
+    xs.sort_by(f32::total_cmp);
+
+    let mut min_dx = f32::INFINITY;
+    for pair in xs.windows(2) {
+        let dx = pair[1] - pair[0];
+        if dx.is_finite() && dx > f32::EPSILON {
+            min_dx = min_dx.min(dx);
+        }
+    }
+
+    if min_dx.is_finite() {
+        (min_dx * 0.8).max(f32::EPSILON)
+    } else {
+        0.8
+    }
+}
+
+/// Computes auto-scaled bounds for a 2D chart, respecting logarithmic axes, vertical error bars,
+/// and bar chart widths/baselines.
 ///
 /// Only scans axes that have at least one unset manual bound (`x_min`/`x_max` or `y_min`/`y_max`).
 /// Valid positive `y_err` values expand the Y range to `[y - y_err, y + y_err]`, while guarding
 /// logarithmic Y axes against `y - y_err <= 0.0` so `pad_axis` never falls back to `(0.1, 10.0)`.
+/// For [`SeriesStyle::Bars`], horizontal bounds expand by `± bar_width / 2` so outer bars stay
+/// completely visible, and linear Y bounds include the `0.0` baseline.
 #[must_use]
 pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Option<AxisBounds>) {
     let need_x = chart.x_min().is_none() || chart.x_max().is_none();
@@ -102,6 +143,14 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
     let mut has_y = false;
 
     for series in &chart.series {
+        let is_bars = matches!(series.style, SeriesStyle::Bars { .. });
+        let half_w = if is_bars {
+            infer_bar_width(series) * 0.5
+        } else {
+            0.0
+        };
+        let mut series_has_finite = false;
+
         for p in series.points() {
             if !p.x.is_finite() || !p.y.is_finite() {
                 continue;
@@ -109,9 +158,17 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
             if (log_x && p.x <= 0.0) || (log_y && p.y <= 0.0) {
                 continue;
             }
+            series_has_finite = true;
             if need_x {
-                xmin = xmin.min(p.x);
-                xmax = xmax.max(p.x);
+                if is_bars {
+                    let x_lo = p.x - half_w;
+                    let x_hi = p.x + half_w;
+                    xmin = xmin.min(if !log_x || x_lo > 0.0 { x_lo } else { p.x });
+                    xmax = xmax.max(if x_hi.is_finite() { x_hi } else { p.x });
+                } else {
+                    xmin = xmin.min(p.x);
+                    xmax = xmax.max(p.x);
+                }
                 has_x = true;
             }
             if need_y {
@@ -138,6 +195,11 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
                 ymax = ymax.max(y_hi);
                 has_y = true;
             }
+        }
+
+        if is_bars && series_has_finite && need_y && !log_y {
+            ymin = ymin.min(0.0);
+            ymax = ymax.max(0.0);
         }
     }
 
@@ -535,6 +597,30 @@ pub(crate) fn bounds_for_chart_3d(chart: &Chart3D) -> ((f32, f32), (f32, f32), (
         }
     }
 
+    for surface in chart.surfaces() {
+        let xs = surface.x_coords();
+        let ys = surface.y_coords();
+        let zs = surface.z_values();
+        let nx = xs.len();
+        for (iy, &y) in ys.iter().enumerate() {
+            for (ix, &x) in xs.iter().enumerate() {
+                if let Some(&z) = zs.get(iy * nx + ix)
+                    && x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+                {
+                    x_min = x_min.min(x);
+                    x_max = x_max.max(x);
+                    y_min = y_min.min(y);
+                    y_max = y_max.max(y);
+                    z_min = z_min.min(z);
+                    z_max = z_max.max(z);
+                    has_data = true;
+                }
+            }
+        }
+    }
+
     if !has_data {
         return ((0.0, 1.0), (0.0, 1.0), (0.0, 1.0));
     }
@@ -870,7 +956,7 @@ pub(crate) fn split_and_clip_polyline_3d(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Point3D, Series, Series3D, SeriesStyle};
+    use crate::model::{Series3D, Surface3D};
 
     #[test]
     fn calculate_grid_covers_edge_and_typical_counts() {
@@ -1246,5 +1332,32 @@ mod tests {
         )
         .expect("snap invalid err");
         assert_eq!(m2.y_err, None);
+    }
+
+    #[test]
+    fn infer_bar_width_and_bounds_for_bars_and_surface3d_work() {
+        let auto_bars = Series::new(
+            "bars",
+            SeriesStyle::Bars {
+                bar_width: None,
+                color: None,
+            },
+        )
+        .with_points([(1.0, 4.0), (3.0, 9.0), (5.0, 2.0)]);
+        assert!((infer_bar_width(&auto_bars) - 1.6).abs() < 1e-5);
+
+        let bar_chart = SingleChart::new("Bars").add_series(auto_bars);
+        let ((xmin, xmax), (ymin, ymax)) = resolve_2d_bounds(&bar_chart);
+        // x spans [1.0 - 0.8, 5.0 + 0.8] = [0.2, 5.8], padded 5%
+        assert!(xmin < 0.2 && xmax > 5.8);
+        // y anchors at 0.0 baseline, padded 5% -> ymin < 0, ymax > 9
+        assert!(ymin < 0.0 && ymax > 9.0);
+
+        let surface = Surface3D::from_fn("z", (-2.0, 2.0), (-3.0, 3.0), 3, 3, |x, y| x * x + y);
+        let chart3d = Chart3D::new("Surface").add_surface(surface);
+        let ((bx0, bx1), (by0, by1), (bz0, bz1)) = bounds_for_chart_3d(&chart3d);
+        assert!(bx0 < -2.0 && bx1 > 2.0);
+        assert!(by0 < -3.0 && by1 > 3.0);
+        assert!(bz0 < -3.0 && bz1 > 7.0);
     }
 }

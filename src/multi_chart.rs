@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -34,6 +35,7 @@ use plotters::prelude::*;
 use plotters_iced2::{Chart, ChartWidget, DrawingArea};
 
 use crate::error::CartesiusError;
+use crate::export::{ExportFormat, ExportTileInput, export_multi_chart};
 use crate::html::{HtmlTileInput, open_html_in_browser, render_multi_chart_html, write_html_file};
 use crate::layout::{
     View2DTransform, apply_box_zoom_2d, calculate_grid, resolve_2d_bounds_with_view,
@@ -42,7 +44,10 @@ use crate::layout::{
 use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
 use crate::overlay_2d::{Hover2D, draw_2d_overlay};
 use crate::render_2d::{draw_single_chart, plot_margins_2d};
-use crate::render_3d::{Camera3DView, MAX_SAFE_PROJECTION_SCALE, draw_single_chart_3d};
+use crate::render_3d::{
+    Camera3DView, MARGIN_3D_BOTTOM, MARGIN_3D_LEFT, MARGIN_3D_RIGHT, MARGIN_3D_TOP,
+    draw_single_chart_3d, safe_projection_scale,
+};
 use crate::theme::ChartTheme;
 
 /// Minimum tile width/height in pixels below which chart rendering is skipped to avoid degenerate layouts.
@@ -243,9 +248,17 @@ impl GridTile {
             return;
         };
 
-        let safe_scale = cam.base_scale.clamp(0.1, MAX_SAFE_PROJECTION_SCALE);
-        let plot_min_px = (f64::from(bounds.width.min(bounds.height)) - 60.0).max(40.0);
-        let cube_px = plot_min_px * 0.8 * safe_scale;
+        let title_h = match &self.item {
+            GridItem::Chart3D(c) if !c.title.is_empty() => 24.0,
+            _ => 0.0,
+        };
+        let plot_w =
+            (f64::from(bounds.width) - f64::from(MARGIN_3D_LEFT + MARGIN_3D_RIGHT)).max(40.0);
+        let plot_h =
+            (f64::from(bounds.height) - title_h - f64::from(MARGIN_3D_TOP + MARGIN_3D_BOTTOM))
+                .max(40.0);
+        let safe_scale = safe_projection_scale(cam.base_scale, plot_w as u32, plot_h as u32);
+        let cube_px = plot_w.min(plot_h) * 0.8 * safe_scale;
 
         // Dragging content right/down shifts the visible window left/up in camera space.
         let step_x = (-dx_px / cube_px) / cam.zoom;
@@ -1048,6 +1061,41 @@ impl<Message> canvas::Program<Message> for Tile3DOverlay<'_> {
     }
 }
 
+/// Grid layout strategy controlling how tiles are arranged into rows and columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GridLayout {
+    /// Automatically compute near-square `(rows, cols)` dimensions via `calculate_grid`.
+    #[default]
+    Auto,
+    /// Fixed number of columns with rows computed automatically (`div_ceil`).
+    Columns(NonZeroUsize),
+    /// Fixed `(rows, cols)` grid, expanding `rows` if more items are present so no tile is dropped.
+    Fixed {
+        rows: NonZeroUsize,
+        cols: NonZeroUsize,
+    },
+}
+
+impl GridLayout {
+    /// Resolves `(rows, cols)` dimensions for `item_count` tiles.
+    #[must_use]
+    pub(crate) fn resolve(self, item_count: usize) -> (usize, usize) {
+        match self {
+            Self::Auto => calculate_grid(item_count),
+            Self::Columns(cols) => {
+                let c = cols.get();
+                let r = item_count.div_ceil(c).max(1);
+                (r, c)
+            }
+            Self::Fixed { rows, cols } => {
+                let c = cols.get();
+                let r = rows.get().max(item_count.div_ceil(c));
+                (r, c)
+            }
+        }
+    }
+}
+
 /// Thread-safe data snapshot of a [`MultiChart`] without GPU handles or `RefCell`-backed canvas
 /// caches, used to transfer chart definitions cleanly from worker threads to the UI thread in
 /// [`crate::run_session`].
@@ -1057,6 +1105,7 @@ pub(crate) struct MultiChartSpec {
     pub space_x: u32,
     pub space_y: u32,
     pub theme: ChartTheme,
+    pub grid_layout: GridLayout,
 }
 
 /// A grid container of 2D charts, interactive 3D charts, and GPU-rendered RGB8 images.
@@ -1084,6 +1133,7 @@ pub struct MultiChart {
     space_x: u32,
     space_y: u32,
     theme: ChartTheme,
+    grid_layout: GridLayout,
 }
 
 impl Default for MultiChart {
@@ -1099,6 +1149,7 @@ impl fmt::Debug for MultiChart {
             .field("space_x", &self.space_x)
             .field("space_y", &self.space_y)
             .field("theme", &self.theme)
+            .field("grid_layout", &self.grid_layout)
             .finish()
     }
 }
@@ -1112,7 +1163,39 @@ impl MultiChart {
             space_x: 15,
             space_y: 15,
             theme: ChartTheme::default(),
+            grid_layout: GridLayout::default(),
         }
+    }
+
+    /// Sets a fixed number of columns for the grid layout (rows are computed automatically).
+    ///
+    /// Passing `0` restores the automatic near-square grid layout.
+    #[must_use]
+    pub fn with_columns(mut self, cols: usize) -> Self {
+        self.grid_layout = match NonZeroUsize::new(cols) {
+            Some(c) => GridLayout::Columns(c),
+            None => GridLayout::Auto,
+        };
+        self
+    }
+
+    /// Sets an explicit `(rows, cols)` grid layout.
+    ///
+    /// If `rows * cols < self.len()`, `rows` automatically grows so all tiles remain visible.
+    /// Passing `0` for either `rows` or `cols` restores the automatic near-square grid layout.
+    #[must_use]
+    pub fn with_grid(mut self, rows: usize, cols: usize) -> Self {
+        self.grid_layout = match (NonZeroUsize::new(rows), NonZeroUsize::new(cols)) {
+            (Some(r), Some(c)) => GridLayout::Fixed { rows: r, cols: c },
+            _ => GridLayout::Auto,
+        };
+        self
+    }
+
+    /// Returns the resolved `(rows, cols)` grid dimensions for the current tile count and layout.
+    #[must_use]
+    pub fn grid_dimensions(&self) -> (usize, usize) {
+        self.grid_layout.resolve(self.tiles.len())
     }
 
     /// Sets the horizontal spacing (in pixels) between tiles.
@@ -1743,7 +1826,7 @@ impl MultiChart {
             return Space::new().width(Length::Fill).height(Length::Fill).into();
         }
 
-        let (rows, cols) = calculate_grid(n);
+        let (rows, cols) = self.grid_dimensions();
         let mut grid = Column::new()
             .spacing(self.space_y as f32)
             .width(Length::Fill)
@@ -1777,15 +1860,59 @@ impl MultiChart {
             space_x: self.space_x,
             space_y: self.space_y,
             theme: self.theme,
+            grid_layout: self.grid_layout,
         }
     }
 
     /// Reconstructs a [`MultiChart`] with fresh per-tile caches on the UI thread from `spec`.
     pub(crate) fn from_spec(spec: MultiChartSpec) -> Self {
-        Self::new(spec.items)
+        let mut mc = Self::new(spec.items)
             .with_x_space(spec.space_x)
             .with_y_space(spec.space_y)
-            .with_theme(spec.theme)
+            .with_theme(spec.theme);
+        mc.grid_layout = spec.grid_layout;
+        mc
+    }
+
+    /// Exports the entire grid (2D charts, 3D charts, and raw RGB8 images) to a file at `path`
+    /// with dimensions `width × height` in the chosen [`ExportFormat`] (`Svg`, `Png`, `Gif`, or
+    /// `AnimatedGif`).
+    ///
+    /// Active 2D pan/zoom transforms, 3D camera orientations, manual grid dimensions
+    /// (`with_columns` / `with_grid`), legend positions, and [`ChartTheme`] styling are all
+    /// preserved in the exported output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if `width == 0`, `height == 0`, parent directory creation fails,
+    /// or the underlying `plotters` SVG/bitmap/GIF encoder reports an error.
+    pub fn export(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        width: u32,
+        height: u32,
+        format: ExportFormat,
+    ) -> std::io::Result<()> {
+        let tile_inputs: Vec<ExportTileInput<'_>> = self
+            .tiles
+            .iter()
+            .map(|t| ExportTileInput {
+                item: &t.item,
+                view_2d: t.view_2d.get(),
+                camera_3d: t.effective_3d_render_camera(),
+            })
+            .collect();
+        export_multi_chart(
+            path.as_ref(),
+            width,
+            height,
+            format,
+            &tile_inputs,
+            self.grid_dimensions(),
+            self.space_x,
+            self.space_y,
+            self.theme,
+        )
     }
 
     /// Renders the entire grid (2D charts, interactive 3D charts, and raw RGB8 images) into a
@@ -1814,6 +1941,7 @@ impl MultiChart {
         render_multi_chart_html(
             title.as_ref(),
             &tile_inputs,
+            self.grid_dimensions(),
             self.space_x,
             self.space_y,
             self.theme,
@@ -2578,5 +2706,35 @@ mod tests {
         assert!((mc.effective_2d_pan(0).expect("p0").0 - 0.25).abs() < 1e-3);
         assert!((mc.effective_2d_pan(1).expect("p1").0 - 0.25).abs() < 1e-3);
         assert_eq!(mc.tile_cache_generation(2), Some(0));
+    }
+
+    #[test]
+    fn manual_grid_layout_resolves_and_survives_spec_roundtrip() {
+        let charts = || {
+            vec![
+                SingleChart::new("A").into(),
+                SingleChart::new("B").into(),
+                SingleChart::new("C").into(),
+            ]
+        };
+
+        let auto = MultiChart::new(charts());
+        assert_eq!(auto.grid_dimensions(), (1, 3));
+
+        let stacked = MultiChart::new(charts()).with_columns(1);
+        assert_eq!(stacked.grid_dimensions(), (3, 1));
+
+        let fixed = MultiChart::new(charts()).with_grid(2, 2);
+        assert_eq!(fixed.grid_dimensions(), (2, 2));
+
+        // Never drops tiles if rows * cols < len
+        let expanded = MultiChart::new(charts()).with_grid(1, 2);
+        assert_eq!(expanded.grid_dimensions(), (2, 2));
+
+        // Zero resets to Auto
+        assert_eq!(stacked.with_columns(0).grid_dimensions(), (1, 3));
+
+        let roundtripped = MultiChart::from_spec(fixed.into_spec());
+        assert_eq!(roundtripped.grid_dimensions(), (2, 2));
     }
 }

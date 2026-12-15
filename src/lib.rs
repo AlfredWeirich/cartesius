@@ -33,13 +33,22 @@
 //!     double-click to reset.
 //!   - **Synchronized X-axis groups:** Link multiple 2D tiles with [`SingleChart::with_linked_x_group`]
 //!     so X-panning, X-zooming, box-zooming, resets, and vertical hover crosshairs stay aligned.
+//!   - **Bar charts & histograms:** Render discrete bars via [`SeriesStyle::Bars`] or bin raw
+//!     samples automatically with [`Series::histogram`].
+//!   - **Legend positioning:** Place or hide legends per chart with [`SingleChart::with_legend_position`]
+//!     and [`LegendPosition`] (`UpperLeft`, `UpperRight`, `LowerLeft`, `LowerRight`, `Hidden`).
 //!   - **Rotated Y-axis labels & configurable margins:** Y-axis descriptions are rendered rotated
 //!     −90° directly on the `iced` canvas, and label margins can be tuned per chart with
 //!     [`SingleChart::with_y_label_area_size`] and [`SingleChart::with_x_label_area_size`].
-//! - **Interactive 3D charts ([`Chart3D`]):** Back-to-front painter-sorted 3D scatter plots and
-//!   3D polylines with built-in per-tile mouse interaction (left-drag to rotate, right/middle/
-//!   `Shift`+left-drag to pan in camera screen space, scroll wheel to zoom with 3D box clipping,
-//!   double-click to reset) plus programmatic camera controls on [`MultiChart`].
+//! - **Interactive 3D charts ([`Chart3D`]):** Back-to-front painter-sorted 3D scatter plots,
+//!   3D polylines, and Z-colormapped height-field meshes ([`Surface3D`] with [`ColorMap`]
+//!   `Viridis`, `Plasma`, `Turbo`, `Grayscale`) with built-in per-tile mouse interaction (left-drag
+//!   to rotate, right/middle/`Shift`+left-drag to pan in camera screen space, scroll wheel to zoom
+//!   with 3D box clipping, double-click to reset), configurable [`LegendPosition`], and programmatic
+//!   camera controls on [`MultiChart`].
+//! - **Manual grid layout & direct image/vector export:** Override automatic near-square grid sizing
+//!   with [`MultiChart::with_columns`] or [`MultiChart::with_grid`], and export any grid directly to
+//!   SVG, PNG, static GIF, or turntable-animated GIF via [`MultiChart::export`] and [`ExportFormat`].
 //! - **GPU-accelerated images ([`RawImage`]):** Zero-copy `bytes::Bytes` RGBA8 upload with validated
 //!   buffer dimensions via [`RawImage::try_new`] and [`expected_rgb_len`].
 //! - **Light & dark themes ([`ChartTheme`]):** Built-in [`ChartTheme::light`] and [`ChartTheme::dark`]
@@ -55,10 +64,10 @@
 //!   error-bar-aware bounds resolution, 2D/3D polyline clipping, and nearest-point snapping.
 //! - **Rendering (`render_2d`, `render_3d`, `overlay_2d`):** Plotters-backed 2D/3D chart drawing,
 //!   clipped vertical error bars, and the lightweight `iced` canvas hover/box-zoom overlay.
-//! - **Widget, runner & export (`multi_chart`, `runner`, `session`, `html`):** [`MultiChart`]
-//!   per-tile cache management, reactive 2D/3D canvas interaction overlays, the [`run_static`]
-//!   standalone window helper, the [`run_session`] non-modal multi-window runner, and
-//!   self-contained HTML/SVG browser export.
+//! - **Widget, runner & export (`multi_chart`, `runner`, `session`, `html`, `export`):** [`MultiChart`]
+//!   per-tile cache management, manual or auto-layout grids, reactive 2D/3D canvas interaction
+//!   overlays, the [`run_static`] standalone window helper, the [`run_session`] non-modal
+//!   multi-window runner, self-contained HTML/SVG browser export, and SVG/PNG/GIF file export.
 //!
 //! # Examples
 //!
@@ -196,7 +205,7 @@
 //!
 //! ## Runnable Repository Examples
 //!
-//! All 9 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
+//! All 10 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
 //!
 //! | Command | Highlights |
 //! | :--- | :--- |
@@ -209,6 +218,7 @@
 //! | `cargo run --example inspect_2d` | Interactive 2D inspection with hover crosshairs, nearest-point tooltips, box zoom, synchronized X-axis groups, and log-log axes. |
 //! | `cargo run --example browser_export` | Non-blocking self-contained HTML5/SVG dashboard export via [`MultiChart::show_in_browser`] (2D linked charts, 3D helix, RGB8 image). |
 //! | `cargo run --example nonmodal_session` | Multiple independent non-modal native `iced` plot windows opened and streamed live from a worker thread via [`run_session`]. |
+//! | `cargo run --example surface_and_bars` | 2×2 manual grid showcasing [`Series::histogram`], [`SeriesStyle::Bars`] with error bars, [`LegendPosition`], Z-colormapped [`Surface3D`] meshes, and [`MultiChart::export`] to SVG/PNG/animated GIF. |
 
 #![warn(missing_docs)]
 
@@ -216,6 +226,8 @@
 
 /// Typed error enum returned by fallible constructors and mutators.
 mod error;
+/// Unified vector/raster file export (`Svg`, `Png`, `Gif`, `AnimatedGif`).
+mod export;
 /// Self-contained interactive HTML/SVG export and non-blocking browser launcher.
 mod html;
 /// Grid sizing, linear/log bounds calculation, clipping, and nearest-point snapping.
@@ -242,10 +254,13 @@ mod theme;
 /// Typed error enum for invalid bounds, image dimensions, or out-of-range tile/series indices.
 pub use error::CartesiusError;
 
-/// Core 2D/3D chart, series, point, and raw RGB8 image data types.
+/// Output file format for [`MultiChart::export`].
+pub use export::ExportFormat;
+
+/// Core 2D/3D chart, series, point, surface, legend, and raw RGB8 image data types.
 pub use model::{
-    Chart3D, GridItem, Point3D, PointData, RawImage, Series, Series3D, SeriesStyle, SingleChart,
-    expected_rgb_len,
+    Chart3D, ColorMap, GridItem, LegendPosition, Point3D, PointData, RawImage, Series, Series3D,
+    SeriesStyle, SingleChart, Surface3D, expected_rgb_len,
 };
 
 /// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.

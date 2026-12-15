@@ -1,6 +1,6 @@
 [package]
 name = "cartesius"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.88"
 
@@ -9,7 +9,7 @@ repository = "https://github.com/AlfredWeirich/tiny_plot_lib"
 keywords = ["plot", "2d", "3d", "scientific", "interactive"]
 categories = ["graphics", "visualization"]
 license = "MIT OR Apache-2.0"
-exclude = ["SplineDemo.gif", ".tokensave/", "Review.md"]
+exclude = [".tokensave/", "Review.md", "assets/*"]
 
 [dependencies]
 bytes = "1"

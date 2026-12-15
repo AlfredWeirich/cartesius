@@ -248,8 +248,87 @@ impl From<(f32, f32, f32)> for Point3D {
     }
 }
 
+/// Placement of the series legend box inside a 2D or 3D chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegendPosition {
+    /// Upper-left corner of the plot area.
+    UpperLeft,
+    /// Upper-right corner of the plot area (default).
+    #[default]
+    UpperRight,
+    /// Lower-left corner of the plot area.
+    LowerLeft,
+    /// Lower-right corner of the plot area.
+    LowerRight,
+    /// Hide the legend completely, even when series have non-empty labels.
+    Hidden,
+}
+
+/// Perceptual and scientific color maps for scalar height fields such as [`Surface3D`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMap {
+    /// Perceptually uniform dark-purple → teal → yellow palette (default).
+    #[default]
+    Viridis,
+    /// Perceptually uniform indigo → magenta → bright-yellow palette.
+    Plasma,
+    /// High-contrast blue → cyan → green → yellow → red scientific palette.
+    Turbo,
+    /// Monochrome dark → bright luminance ramp.
+    Grayscale,
+}
+
+impl ColorMap {
+    /// Samples an `[r, g, b]` color along this colormap for a normalized scalar `t ∈ [0.0, 1.0]`.
+    ///
+    /// Non-finite inputs map to `0.0`; out-of-range inputs are clamped to `0.0..=1.0`.
+    #[must_use]
+    pub fn sample(self, t: f32) -> [u8; 3] {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let stops: &[[u8; 3]] = match self {
+            Self::Viridis => &[
+                [68, 1, 84],
+                [59, 82, 139],
+                [33, 145, 140],
+                [94, 201, 98],
+                [253, 231, 37],
+            ],
+            Self::Plasma => &[
+                [13, 8, 135],
+                [126, 3, 168],
+                [204, 71, 120],
+                [248, 149, 64],
+                [240, 249, 33],
+            ],
+            Self::Turbo => &[
+                [48, 18, 59],
+                [40, 188, 235],
+                [164, 252, 60],
+                [251, 126, 33],
+                [122, 4, 3],
+            ],
+            Self::Grayscale => &[[20, 20, 20], [135, 135, 135], [245, 245, 245]],
+        };
+
+        let last = stops.len() - 1;
+        let scaled = t * last as f32;
+        let idx = (scaled.floor() as usize).min(last.saturating_sub(1));
+        let frac = (scaled - idx as f32).clamp(0.0, 1.0);
+        let a = stops[idx];
+        let b = stops[idx + 1];
+        let lerp = |c0: u8, c1: u8| -> u8 {
+            (f32::from(c0) + (f32::from(c1) - f32::from(c0)) * frac).round() as u8
+        };
+        [lerp(a[0], b[0]), lerp(a[1], b[1]), lerp(a[2], b[2])]
+    }
+}
+
 /// Visual representation of a 2D or 3D data series.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeriesStyle {
     /// Connected polyline segments.
     Line {
@@ -267,6 +346,17 @@ pub enum SeriesStyle {
         /// Optional default RGB color; if `None`, a palette color is chosen automatically.
         color: Option<[u8; 3]>,
     },
+    /// Vertical bars for bar charts and histograms (2D charts).
+    ///
+    /// Each [`PointData`] `(x, y)` renders a filled bar centered at `x` spanning from `0.0` (or
+    /// `ymin` on logarithmic Y axes) to `y`. When `bar_width` is `None`, the bar width is inferred
+    /// automatically from the minimum positive horizontal spacing between consecutive points.
+    Bars {
+        /// Optional bar width in X data units (`None` = inferred from minimum positive X spacing).
+        bar_width: Option<f32>,
+        /// Optional default RGB fill color; if `None`, a palette color is chosen automatically.
+        color: Option<[u8; 3]>,
+    },
 }
 
 impl SeriesStyle {
@@ -274,14 +364,18 @@ impl SeriesStyle {
     #[must_use]
     pub(crate) fn color(&self) -> Option<[u8; 3]> {
         match *self {
-            Self::Line { color, .. } | Self::Scatter { color, .. } => color,
+            Self::Line { color, .. } | Self::Scatter { color, .. } | Self::Bars { color, .. } => {
+                color
+            }
         }
     }
 
     /// Updates the RGB color configured on this style.
     pub(crate) fn set_color(&mut self, new_color: Option<[u8; 3]>) {
         match self {
-            Self::Line { color, .. } | Self::Scatter { color, .. } => *color = new_color,
+            Self::Line { color, .. } | Self::Scatter { color, .. } | Self::Bars { color, .. } => {
+                *color = new_color;
+            }
         }
     }
 }
@@ -311,6 +405,79 @@ impl Series {
             window_len: None,
             style,
         }
+    }
+
+    /// Builds a binned histogram [`Series`] (using [`SeriesStyle::Bars`]) from raw `f32` samples.
+    ///
+    /// Non-finite samples are ignored. Each bin is placed at its horizontal center with its height
+    /// equal to the bin sample count and `bar_width` set to `0.9 * bin_width` for crisp visual
+    /// separation. Returns an empty bar series if `bins == 0` or no finite samples exist.
+    #[must_use]
+    pub fn histogram(
+        label: impl Into<String>,
+        samples: &[f32],
+        bins: usize,
+        color: Option<[u8; 3]>,
+    ) -> Self {
+        if bins == 0 {
+            return Self::new(
+                label,
+                SeriesStyle::Bars {
+                    bar_width: None,
+                    color,
+                },
+            );
+        }
+
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut finite_count = 0usize;
+        for &v in samples {
+            if v.is_finite() {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                finite_count += 1;
+            }
+        }
+        if finite_count == 0 {
+            return Self::new(
+                label,
+                SeriesStyle::Bars {
+                    bar_width: None,
+                    color,
+                },
+            );
+        }
+
+        let (lo, hi) = if (max_v - min_v).abs() < f32::EPSILON {
+            (min_v - 0.5, max_v + 0.5)
+        } else {
+            (min_v, max_v)
+        };
+        let bin_width = (hi - lo) / bins as f32;
+        let mut counts = vec![0u32; bins];
+        for &v in samples {
+            if !v.is_finite() {
+                continue;
+            }
+            let raw_idx = ((v - lo) / bin_width).floor() as isize;
+            let idx = raw_idx.clamp(0, (bins - 1) as isize) as usize;
+            counts[idx] = counts[idx].saturating_add(1);
+        }
+
+        let points = counts.into_iter().enumerate().map(|(i, c)| {
+            let center = lo + (i as f32 + 0.5) * bin_width;
+            PointData::new(center, c as f32)
+        });
+
+        Self::new(
+            label,
+            SeriesStyle::Bars {
+                bar_width: Some(bin_width * 0.9),
+                color,
+            },
+        )
+        .with_points(points)
     }
 
     /// Populates the series with initial points, applying any configured window limit.
@@ -505,6 +672,7 @@ pub struct SingleChart {
     crosshair: bool,
     x_label_area_size: Option<u32>,
     y_label_area_size: Option<u32>,
+    legend_position: LegendPosition,
 }
 
 impl Default for SingleChart {
@@ -526,6 +694,7 @@ impl Default for SingleChart {
             crosshair: true,
             x_label_area_size: None,
             y_label_area_size: None,
+            legend_position: LegendPosition::default(),
         }
     }
 }
@@ -751,6 +920,19 @@ impl SingleChart {
     pub fn y_label_area_size(&self) -> Option<u32> {
         self.y_label_area_size
     }
+
+    /// Sets the [`LegendPosition`] for this 2D chart (defaults to [`LegendPosition::UpperRight`]).
+    #[must_use]
+    pub fn with_legend_position(mut self, position: LegendPosition) -> Self {
+        self.legend_position = position;
+        self
+    }
+
+    /// Returns the configured [`LegendPosition`] for this 2D chart.
+    #[must_use]
+    pub fn legend_position(&self) -> LegendPosition {
+        self.legend_position
+    }
 }
 
 /// Validates a manual `[min, max]` axis range for finiteness, ordering, and positivity on log axes.
@@ -766,6 +948,174 @@ fn validate_axis_range(min: f32, max: f32, is_log: bool) -> Result<(), Cartesius
         return Err(CartesiusError::InvalidLogAxisRange { min, max });
     }
     Ok(())
+}
+
+/// A regular 2D height-field surface `z = f(x, y)` rendered as color-mapped, depth-sorted quads
+/// inside a [`Chart3D`].
+///
+/// Use [`Surface3D::from_fn`] for analytical functions or [`Surface3D::try_from_grid`] for
+/// precomputed row-major height matrices (`z[iy * nx + ix]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Surface3D {
+    /// Optional legend label (empty labels are omitted from the legend).
+    pub label: String,
+    x_coords: Vec<f32>,
+    y_coords: Vec<f32>,
+    z_values: Vec<f32>,
+    colormap: ColorMap,
+    wireframe: bool,
+    alpha: f64,
+}
+
+impl Surface3D {
+    /// Samples an analytical function `z = f(x, y)` on a regular `nx × ny` grid spanning
+    /// `x_range` and `y_range`.
+    ///
+    /// Grid dimensions `< 2` or non-finite ranges produce an empty surface (at least a 2×2 grid
+    /// is required to form surface quads).
+    #[must_use]
+    pub fn from_fn(
+        label: impl Into<String>,
+        x_range: (f32, f32),
+        y_range: (f32, f32),
+        nx: usize,
+        ny: usize,
+        f: impl Fn(f32, f32) -> f32,
+    ) -> Self {
+        if nx < 2
+            || ny < 2
+            || !x_range.0.is_finite()
+            || !x_range.1.is_finite()
+            || !y_range.0.is_finite()
+            || !y_range.1.is_finite()
+        {
+            return Self {
+                label: label.into(),
+                x_coords: Vec::new(),
+                y_coords: Vec::new(),
+                z_values: Vec::new(),
+                colormap: ColorMap::default(),
+                wireframe: true,
+                alpha: 0.9,
+            };
+        }
+
+        let x_coords: Vec<f32> = (0..nx)
+            .map(|ix| x_range.0 + (x_range.1 - x_range.0) * (ix as f32 / (nx - 1) as f32))
+            .collect();
+        let y_coords: Vec<f32> = (0..ny)
+            .map(|iy| y_range.0 + (y_range.1 - y_range.0) * (iy as f32 / (ny - 1) as f32))
+            .collect();
+        let mut z_values = Vec::with_capacity(nx * ny);
+        for &y in &y_coords {
+            for &x in &x_coords {
+                z_values.push(f(x, y));
+            }
+        }
+
+        Self {
+            label: label.into(),
+            x_coords,
+            y_coords,
+            z_values,
+            colormap: ColorMap::default(),
+            wireframe: true,
+            alpha: 0.9,
+        }
+    }
+
+    /// Creates a [`Surface3D`] from explicit `x_coords`, `y_coords`, and a row-major `z_values`
+    /// matrix of length `x_coords.len() * y_coords.len()` (`z[iy * nx + ix]`).
+    ///
+    /// Returns `None` if either axis has fewer than 2 samples or `z_values.len()` does not match
+    /// `x_coords.len() * y_coords.len()`.
+    #[must_use]
+    pub fn try_from_grid(
+        label: impl Into<String>,
+        x_coords: Vec<f32>,
+        y_coords: Vec<f32>,
+        z_values: Vec<f32>,
+    ) -> Option<Self> {
+        let nx = x_coords.len();
+        let ny = y_coords.len();
+        if nx < 2 || ny < 2 {
+            return None;
+        }
+        let expected = nx.checked_mul(ny)?;
+        if z_values.len() != expected {
+            return None;
+        }
+        Some(Self {
+            label: label.into(),
+            x_coords,
+            y_coords,
+            z_values,
+            colormap: ColorMap::default(),
+            wireframe: true,
+            alpha: 0.9,
+        })
+    }
+
+    /// Sets the [`ColorMap`] used to color surface quads by normalized Z height.
+    #[must_use]
+    pub fn with_colormap(mut self, colormap: ColorMap) -> Self {
+        self.colormap = colormap;
+        self
+    }
+
+    /// Enables or disables subtle wireframe quad outlines (enabled by default).
+    #[must_use]
+    pub fn with_wireframe(mut self, enabled: bool) -> Self {
+        self.wireframe = enabled;
+        self
+    }
+
+    /// Sets the surface fill opacity clamped to `0.05..=1.0` (defaults to `0.9`).
+    #[must_use]
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.alpha = if alpha.is_finite() {
+            alpha.clamp(0.05, 1.0)
+        } else {
+            0.9
+        };
+        self
+    }
+
+    /// Returns the X grid coordinates.
+    #[must_use]
+    pub fn x_coords(&self) -> &[f32] {
+        &self.x_coords
+    }
+
+    /// Returns the Y grid coordinates.
+    #[must_use]
+    pub fn y_coords(&self) -> &[f32] {
+        &self.y_coords
+    }
+
+    /// Returns the row-major Z height values (`z[iy * nx + ix]`).
+    #[must_use]
+    pub fn z_values(&self) -> &[f32] {
+        &self.z_values
+    }
+
+    /// Returns the configured [`ColorMap`].
+    #[must_use]
+    pub fn colormap(&self) -> ColorMap {
+        self.colormap
+    }
+
+    /// Returns whether wireframe quad outlines are enabled.
+    #[must_use]
+    pub fn wireframe(&self) -> bool {
+        self.wireframe
+    }
+
+    /// Returns the fill opacity (`0.05..=1.0`).
+    #[must_use]
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
 }
 
 /// Configuration and data for an interactive 3D Cartesian chart tile.
@@ -791,6 +1141,8 @@ pub struct Chart3D {
     pub yaw: f64,
     /// Projection scale factor (defaults to `0.7`).
     pub scale: f64,
+    surfaces: Vec<Surface3D>,
+    legend_position: LegendPosition,
 }
 
 impl Default for Chart3D {
@@ -804,6 +1156,8 @@ impl Default for Chart3D {
             pitch: 0.5,
             yaw: 0.5,
             scale: 0.7,
+            surfaces: Vec::new(),
+            legend_position: LegendPosition::default(),
         }
     }
 }
@@ -830,6 +1184,44 @@ impl Chart3D {
     pub fn add_series(mut self, series: Series3D) -> Self {
         self.series.push(series);
         self
+    }
+
+    /// Replaces the 3D chart's surface list.
+    #[must_use]
+    pub fn with_surfaces(mut self, surfaces: Vec<Surface3D>) -> Self {
+        self.surfaces = surfaces;
+        self
+    }
+
+    /// Appends a 3D height-field [`Surface3D`] to the chart.
+    #[must_use]
+    pub fn add_surface(mut self, surface: Surface3D) -> Self {
+        self.surfaces.push(surface);
+        self
+    }
+
+    /// Returns a read-only slice of all [`Surface3D`] meshes attached to this 3D chart.
+    #[must_use]
+    pub fn surfaces(&self) -> &[Surface3D] {
+        &self.surfaces
+    }
+
+    /// Returns a mutable reference to all [`Surface3D`] meshes attached to this 3D chart.
+    pub fn surfaces_mut(&mut self) -> &mut Vec<Surface3D> {
+        &mut self.surfaces
+    }
+
+    /// Sets the [`LegendPosition`] for this 3D chart (defaults to [`LegendPosition::UpperRight`]).
+    #[must_use]
+    pub fn with_legend_position(mut self, position: LegendPosition) -> Self {
+        self.legend_position = position;
+        self
+    }
+
+    /// Returns the configured [`LegendPosition`] for this 3D chart.
+    #[must_use]
+    pub fn legend_position(&self) -> LegendPosition {
+        self.legend_position
     }
 
     /// Sets axis labels for the X, Y, and Z axes.
@@ -999,6 +1391,93 @@ mod tests {
                 .log_scale(true, false)
                 .try_with_x_range(0.1, 10.0)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn colormap_sample_clamps_bounds_and_handles_nan() {
+        assert_eq!(ColorMap::Viridis.sample(0.0), [68, 1, 84]);
+        assert_eq!(ColorMap::Viridis.sample(-1.0), [68, 1, 84]);
+        assert_eq!(ColorMap::Viridis.sample(f32::NAN), [68, 1, 84]);
+        assert_eq!(ColorMap::Viridis.sample(1.0), [253, 231, 37]);
+        assert_eq!(ColorMap::Viridis.sample(2.0), [253, 231, 37]);
+        assert_eq!(ColorMap::Grayscale.sample(0.5), [135, 135, 135]);
+    }
+
+    #[test]
+    fn series_histogram_bins_samples_and_handles_edge_cases() {
+        let empty = Series::histogram("empty", &[], 5, None);
+        assert!(empty.points().is_empty());
+
+        let zero_bins = Series::histogram("zero", &[1.0, 2.0], 0, None);
+        assert!(zero_bins.points().is_empty());
+
+        let constant = Series::histogram("const", &[3.0, 3.0, 3.0], 4, Some([10, 20, 30]));
+        assert_eq!(constant.points().len(), 4);
+        let total_const: f32 = constant.points().iter().map(|p| p.y).sum();
+        assert!((total_const - 3.0).abs() < 1e-5);
+
+        let hist = Series::histogram(
+            "samples",
+            &[0.0, 0.2, 0.9, 1.5, 2.0, f32::NAN, f32::INFINITY],
+            2,
+            None,
+        );
+        assert_eq!(hist.points().len(), 2);
+        assert!((hist.points()[0].y - 3.0).abs() < 1e-5);
+        assert!((hist.points()[1].y - 2.0).abs() < 1e-5);
+        assert!(matches!(
+            hist.style,
+            SeriesStyle::Bars {
+                bar_width: Some(w),
+                color: None
+            } if (w - 0.9).abs() < 1e-5
+        ));
+    }
+
+    #[test]
+    fn surface3d_constructors_validate_grid_and_builders() {
+        let s = Surface3D::from_fn("fn", (-1.0, 1.0), (0.0, 2.0), 4, 3, |x, y| x + y)
+            .with_colormap(ColorMap::Plasma)
+            .with_wireframe(false)
+            .with_alpha(0.6);
+        assert_eq!(s.x_coords().len(), 4);
+        assert_eq!(s.y_coords().len(), 3);
+        assert_eq!(s.z_values().len(), 12);
+        assert_eq!(s.colormap(), ColorMap::Plasma);
+        assert!(!s.wireframe());
+        assert!((s.alpha() - 0.6).abs() < 1e-9);
+
+        let invalid_tiny = Surface3D::from_fn("tiny", (0.0, 1.0), (0.0, 1.0), 1, 5, |x, _| x);
+        assert!(invalid_tiny.z_values().is_empty());
+
+        assert!(Surface3D::try_from_grid("bad", vec![0.0, 1.0], vec![0.0, 1.0], vec![1.0]).is_none());
+        let ok = Surface3D::try_from_grid(
+            "ok",
+            vec![0.0, 1.0],
+            vec![0.0, 1.0],
+            vec![1.0, 2.0, 3.0, 4.0],
+        )
+        .expect("valid 2x2 grid");
+        assert_eq!(ok.z_values(), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn legend_position_defaults_and_overrides_work() {
+        let c2 = SingleChart::new("2D");
+        assert_eq!(c2.legend_position(), LegendPosition::UpperRight);
+        assert_eq!(
+            c2.with_legend_position(LegendPosition::Hidden)
+                .legend_position(),
+            LegendPosition::Hidden
+        );
+
+        let c3 = Chart3D::new("3D");
+        assert_eq!(c3.legend_position(), LegendPosition::UpperRight);
+        assert_eq!(
+            c3.with_legend_position(LegendPosition::LowerLeft)
+                .legend_position(),
+            LegendPosition::LowerLeft
         );
     }
 }

@@ -1,5 +1,7 @@
 # cartesius
 
+![3D Surface](https://raw.githubusercontent.com/AlfredWeirich/cartesius/master/assets/3D_Surface.gif)
+
 A powerful, cache-friendly **multi-chart grid widget** for Rust built on top of
 [`iced`](https://github.com/iced-rs/iced) (`0.14`) and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 
@@ -12,7 +14,10 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 
 - **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or GPU texture handle for images), so live updates to one series never force static sibling tiles to redraw.
 - **GPU-accelerated images** – `GridItem::Image` uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required).
-- **Interactive depth-sorted 3D charts** – back-to-front painter's sorting for 3D scatter plots plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
+- **Interactive depth-sorted 3D charts & surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`) plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
+- **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
+- **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
+- **Direct SVG, PNG & GIF export** – `MultiChart::export(path, width, height, ExportFormat)` renders the full grid headlessly to `Svg`, `Png`, static `Gif`, or turntable `AnimatedGif`.
 - **Light & dark themes** – configurable `ChartTheme` (`ChartTheme::light()`, `ChartTheme::dark()`, or custom RGB palettes) across 2D charts, 3D charts, and image tiles.
 - **Vertical error bars (`±σ`)** – `PointData::with_y_err(err)` renders viewport-clipped vertical uncertainty bars with end caps underneath both `Scatter` and `Line` series, includes them in linear and log-safe auto-scaling, and shows `y ± err` in the 2D hover tooltip.
 - **Logarithmic & manual axes** – supports linear and logarithmic X/Y scaling with safe multiplicative padding, custom log tick key points, and validated axis bounds.
@@ -247,6 +252,46 @@ fn main() -> iced::Result {
 }
 ```
 
+### 3. Bar Charts, Histograms, 3D Surfaces & Direct Export
+
+Arrange charts in an explicit grid (`with_columns` / `with_grid`), bin histograms automatically, position legends per chart, attach colormapped `Surface3D` meshes, and export directly to SVG, PNG, or animated GIF:
+
+```rust
+use cartesius::{
+    Chart3D, ColorMap, ExportFormat, GridItem, LegendPosition, MultiChart,
+    Series, SingleChart, Surface3D,
+};
+
+fn main() -> std::io::Result<()> {
+    let hist = Series::histogram("Samples", &[0.1, 0.2, 0.25, 0.6, 0.8, 0.85], 4, None);
+    let chart_2d = SingleChart::new("Histogram")
+        .add_series(hist)
+        .with_legend_position(LegendPosition::UpperLeft);
+
+    let surface = Surface3D::from_fn("Wave", (-3.0, 3.0), (-3.0, 3.0), 24, 24, |x, y| {
+        (x * x + y * y).sqrt().cos()
+    })
+    .with_colormap(ColorMap::Viridis);
+
+    let chart_3d = Chart3D::new("3D Surface")
+        .with_surfaces(vec![surface])
+        .with_legend_position(LegendPosition::Hidden);
+
+    let grid = MultiChart::new(vec![GridItem::from(chart_2d), GridItem::from(chart_3d)])
+        .with_columns(2);
+
+    grid.export("report.svg", 1200, 600, ExportFormat::Svg)?;
+    grid.export("report.png", 1200, 600, ExportFormat::Png)?;
+    grid.export(
+        "turntable.gif",
+        800,
+        500,
+        ExportFormat::AnimatedGif { frames: 24, frame_delay_ms: 80 },
+    )?;
+    Ok(())
+}
+```
+
 ---
 
 ## Running the Examples
@@ -254,6 +299,7 @@ fn main() -> iced::Result {
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example surface_and_bars
 cargo run --example browser_export
 cargo run --example nonmodal_session
 cargo run --example error_bars
@@ -273,13 +319,16 @@ cargo run --example scatter3d_rotate
 | :--- | :--- |
 | `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
-| `SeriesStyle` | `Line { width, color }` or `Scatter { radius, filled, color }`. |
-| `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`). |
-| `SingleChart` | 2D Cartesian chart with title, axis labels, rotated −90° Y-axis label, configurable margins (`with_y_label_area_size`, `with_x_label_area_size`), linear/log axes, linked X-axis groups, and manual or auto-scaled bounds. |
-| `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers, and local mouse drag/zoom. |
+| `SeriesStyle` | `Line { width, color }`, `Scatter { radius, filled, color }`, or `Bars { bar_width, color }`. |
+| `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`) and `Series::histogram(...)` binning helper. |
+| `LegendPosition` | Per-chart legend placement (`UpperLeft`, `UpperRight`, `LowerLeft`, `LowerRight`, `Hidden`). |
+| `SingleChart` | 2D Cartesian chart with title, axis labels, rotated −90° Y-axis label, configurable margins (`with_y_label_area_size`, `with_x_label_area_size`), linear/log axes, legend position, linked X-axis groups, and manual or auto-scaled bounds. |
+| `Surface3D` / `ColorMap` | 3D height-field surface mesh (`from_fn`, `try_from_grid`, wireframe, alpha) with built-in colormaps (`Viridis`, `Plasma`, `Turbo`, `Grayscale`). |
+| `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers and `Surface3D` meshes, legend position, and local mouse drag/zoom. |
 | `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |
-| `MultiChart` | Auto-layout grid widget with per-tile caches, theme support, read-only getters, closure mutators (`update_chart`, `update_chart3d`, `update_image`), series/image update helpers, 2D/3D camera helpers, and HTML/browser export (`to_html`, `save_html`, `show_in_browser`). |
+| `ExportFormat` | Unified export format selector (`Svg`, `Png`, `Gif`, `AnimatedGif { frames, frame_delay_ms }`). |
+| `MultiChart` | Auto- or manually-sized (`with_columns`, `with_grid`) grid widget with per-tile caches, theme support, getters/mutators, 2D/3D camera helpers, HTML/browser export (`to_html`, `save_html`, `show_in_browser`), and vector/raster export (`export`). |
 | `run_static` | Blocking standalone single-window `iced` launcher (with built-in 2D/3D mouse interaction). |
 | `run_session` / `SessionHandle` | Non-modal multi-window `iced` session runner allowing worker threads to open, update, and close native plot windows concurrently (`SessionWindowId`, `SessionClosedError`). |
 | `CartesiusError` | Typed error enum returned by fallible constructors and mutators. |

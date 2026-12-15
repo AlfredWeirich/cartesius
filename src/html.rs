@@ -25,9 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use plotters::prelude::{IntoDrawingArea, SVGBackend};
 
 use crate::layout::{
-    View2DTransform, bounds_for_chart_3d, calculate_grid, resolve_2d_bounds_with_view,
+    View2DTransform, bounds_for_chart_3d, infer_bar_width, resolve_2d_bounds_with_view,
 };
-use crate::model::{Chart3D, GridItem, RawImage, SeriesStyle, SingleChart};
+use crate::model::{Chart3D, GridItem, LegendPosition, RawImage, SeriesStyle, SingleChart};
 use crate::render_2d::{draw_single_chart_with_options, plot_margins_2d, series_rgb};
 use crate::render_3d::Camera3DView;
 use crate::theme::ChartTheme;
@@ -55,11 +55,12 @@ pub(crate) struct HtmlTileInput<'a> {
 pub(crate) fn render_multi_chart_html(
     title: &str,
     tiles: &[HtmlTileInput<'_>],
+    grid_dims: (usize, usize),
     space_x: u32,
     space_y: u32,
     theme: ChartTheme,
 ) -> String {
-    let (_, cols) = calculate_grid(tiles.len());
+    let cols = grid_dims.1.max(1);
     let page_bg = theme.background.unwrap_or([245, 247, 250]);
     let tile_bg = theme.background.unwrap_or([255, 255, 255]);
     let [fr, fg, fb] = theme.foreground;
@@ -390,6 +391,17 @@ fn render_2d_svg(chart: &SingleChart, view: View2DTransform, theme: &ChartTheme)
     svg
 }
 
+/// Serializes [`LegendPosition`] to a compact JS tag (`"ul"`, `"ur"`, `"ll"`, `"lr"`, `"hidden"`).
+fn legend_pos_code(pos: LegendPosition) -> &'static str {
+    match pos {
+        LegendPosition::UpperLeft => "ul",
+        LegendPosition::UpperRight => "ur",
+        LegendPosition::LowerLeft => "ll",
+        LegendPosition::LowerRight => "lr",
+        LegendPosition::Hidden => "hidden",
+    }
+}
+
 /// Appends full JSON scene & metadata for a 2D chart tile so the browser runtime can support
 /// interactive drag-panning, cursor-centered wheel zooming, `Cmd`/`Ctrl` box-zooming, double-click
 /// reset, `linked_x_group` synchronization, and nearest-point `y ± σ` tooltips.
@@ -406,10 +418,11 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
         Some(g) => format!("\"{}\"", escape_json_str(g)),
         None => "null".to_owned(),
     };
+    let legend_pos = legend_pos_code(chart.legend_position());
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"logX":{},"logY":{},"crosshair":{},"group":{group_json},"seriesDefs":["#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"logX":{},"logY":{},"crosshair":{},"legendPos":"{legend_pos}","group":{group_json},"seriesDefs":["#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_axis_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_axis_label.as_deref().unwrap_or("")),
@@ -427,14 +440,16 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
             out.push(',');
         }
         let [dr, dg, db] = series_rgb(s.style, k);
-        let (kind, size_or_width, filled) = match s.style {
-            SeriesStyle::Line { width, .. } => ("line", width, true),
-            SeriesStyle::Scatter { radius, filled, .. } => ("scatter", radius, filled),
+        let (kind, size_or_width, filled, bar_w) = match s.style {
+            SeriesStyle::Line { width, .. } => ("line", width, true, 0.0_f32),
+            SeriesStyle::Scatter { radius, filled, .. } => ("scatter", radius, filled, 0.0_f32),
+            SeriesStyle::Bars { .. } => ("bars", 1, true, infer_bar_width(s)),
         };
         let _ = write!(
             out,
-            r##"{{"label":"{}","kind":"{kind}","size":{size_or_width},"filled":{filled},"color":"#{dr:02x}{dg:02x}{db:02x}","pts":["##,
+            r##"{{"label":"{}","kind":"{kind}","size":{size_or_width},"filled":{filled},"barWidth":{},"color":"#{dr:02x}{dg:02x}{db:02x}","pts":["##,
             escape_json_str(&s.label),
+            json_f32(bar_w),
         );
 
         let mut first_pt = true;
@@ -475,10 +490,11 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
 fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView) {
     let base_bounds = bounds_for_chart_3d(chart);
     let ((bx0, bx1), (by0, by1), (bz0, bz1)) = base_bounds;
+    let legend_pos = legend_pos_code(chart.legend_position());
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","zl":"{}","bounds":[[{},{}],[{},{}],[{},{}]],"pitch":{:.6},"yaw":{:.6},"scale":{:.6},"zoom":{:.6},"pan":[{:.6},{:.6},{:.6}],"series":["#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","zl":"{}","legendPos":"{legend_pos}","bounds":[[{},{}],[{},{}],[{},{}]],"pitch":{:.6},"yaw":{:.6},"scale":{:.6},"zoom":{:.6},"pan":[{:.6},{:.6},{:.6}],"series":["#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_label.as_deref().unwrap_or("")),
@@ -507,6 +523,7 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
         let (kind, size_or_width, filled) = match s.style {
             SeriesStyle::Line { width, .. } => ("line", width, true),
             SeriesStyle::Scatter { radius, filled, .. } => ("scatter", radius, filled),
+            SeriesStyle::Bars { .. } => ("bars", 1, true),
         };
 
         let _ = write!(
@@ -540,6 +557,97 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
                 json_f32(p.y),
                 json_f32(p.z),
             );
+        }
+        out.push_str("]}");
+    }
+
+    out.push_str(r#"],"surfaces":["#);
+    let mut first_surf = true;
+    for surface in chart.surfaces() {
+        let xs = surface.x_coords();
+        let ys = surface.y_coords();
+        let zs = surface.z_values();
+        let nx = xs.len();
+        let ny = ys.len();
+        if nx < 2 || ny < 2 || zs.len() < nx * ny {
+            continue;
+        }
+        if !first_surf {
+            out.push(',');
+        }
+        first_surf = false;
+
+        let mut z_lo = f32::INFINITY;
+        let mut z_hi = f32::NEG_INFINITY;
+        for &z in zs {
+            if z.is_finite() {
+                z_lo = z_lo.min(z);
+                z_hi = z_hi.max(z);
+            }
+        }
+        if !z_lo.is_finite() || !z_hi.is_finite() {
+            z_lo = 0.0;
+            z_hi = 1.0;
+        }
+        let z_span = z_hi - z_lo;
+        let [sr, sg, sb] = surface.colormap().sample(0.65);
+
+        let _ = write!(
+            out,
+            r##"{{"label":"{}","nx":{nx},"ny":{ny},"wireframe":{},"alpha":{:.3},"swatch":"#{sr:02x}{sg:02x}{sb:02x}","xs":["##,
+            escape_json_str(&surface.label),
+            surface.wireframe(),
+            surface.alpha(),
+        );
+        for (i, &x) in xs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_f32(x));
+        }
+        out.push_str(r#"],"ys":["#);
+        for (i, &y) in ys.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_f32(y));
+        }
+        out.push_str(r#"],"zs":["#);
+        for (i, &z) in zs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if z.is_finite() {
+                out.push_str(&json_f32(z));
+            } else {
+                out.push_str("null");
+            }
+        }
+        out.push_str(r#"],"colors":["#);
+        let mut first_col = true;
+        for iy in 0..(ny - 1) {
+            for ix in 0..(nx - 1) {
+                if !first_col {
+                    out.push(',');
+                }
+                first_col = false;
+                let z00 = zs[iy * nx + ix];
+                let z10 = zs[iy * nx + ix + 1];
+                let z11 = zs[(iy + 1) * nx + ix + 1];
+                let z01 = zs[(iy + 1) * nx + ix];
+                let z_norm = if z00.is_finite()
+                    && z10.is_finite()
+                    && z11.is_finite()
+                    && z01.is_finite()
+                    && z_span.abs() > f32::EPSILON
+                {
+                    (0.25 * (z00 + z10 + z11 + z01) - z_lo) / z_span
+                } else {
+                    0.5
+                };
+                let [r, g, b] = surface.colormap().sample(z_norm);
+                let _ = write!(out, "\"#{r:02x}{g:02x}{b:02x}\"");
+            }
         }
         out.push_str("]}");
     }
@@ -641,6 +749,33 @@ pub(crate) fn encode_base64(bytes: &[u8]) -> String {
 /// tooltips, `linked_x_group` synchronization, `RawImage` decoding, and interactive 3D `<canvas>`
 /// rotation/panning/zooming.
 const JS_RUNTIME: &str = r#"
+  const LEGEND_FONT_FAMILY = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+  const LEGEND_FONT = `11.5px ${LEGEND_FONT_FAMILY}`;
+  let _legendMeasureCtx = null;
+  const measureLegendText = (text) => {
+    if (!_legendMeasureCtx && typeof document !== "undefined") {
+      const c = document.createElement("canvas");
+      _legendMeasureCtx = c.getContext ? c.getContext("2d") : null;
+    }
+    if (_legendMeasureCtx) {
+      _legendMeasureCtx.font = LEGEND_FONT;
+      return _legendMeasureCtx.measureText(text).width;
+    }
+    return text.length * 8.0;
+  };
+  const fitLegendText = (text, maxW) => {
+    const fullW = measureLegendText(text);
+    if (fullW <= maxW) return { text, width: fullW };
+    const chars = Array.from(text);
+    while (chars.length > 0) {
+      chars.pop();
+      const cand = chars.join("") + "…";
+      const w = measureLegendText(cand);
+      if (w <= maxW) return { text: cand, width: w };
+    }
+    const ellW = Math.min(maxW, measureLegendText("…"));
+    return { text: "…", width: ellW };
+  };
   const fmt = (v) => {
     if (!Number.isFinite(v)) return String(v);
     const a = Math.abs(v);
@@ -824,9 +959,9 @@ const JS_RUNTIME: &str = r#"
         parts.push(`<text x="13" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(-90, 13, ${cy})">${escXml(m.yl)}</text>`);
       }
 
-      // Clipped data layer: error bars first, then lines / scatter points
+      // Clipped data layer: bars, error bars, lines, scatter points
       parts.push(`<g clip-path="url(#clip2d-${idx})">`);
-      for (const s of m.seriesDefs) {
+      const drawErrBars = (s) => {
         for (const p of s.pts) {
           if (!p || p[2] === null) continue;
           if ((m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) continue;
@@ -847,7 +982,34 @@ const JS_RUNTIME: &str = r#"
           ebD += `M${(sx - 3).toFixed(2)},${syHi.toFixed(2)}H${(sx + 3).toFixed(2)}`;
           parts.push(`<path d="${ebD}" stroke="${col}" stroke-width="1" fill="none"/>`);
         }
+      };
 
+      for (const s of m.seriesDefs) {
+        if (s.kind === "bars") {
+          const halfW = s.barWidth * 0.5;
+          const baseY = m.logY ? yr[0] : clamp(0, yr[0], yr[1]);
+          for (const p of s.pts) {
+            if (!p || (m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) continue;
+            const bx0 = Math.max(p[0] - halfW, xr[0]);
+            const bx1 = Math.min(p[0] + halfW, xr[1]);
+            if ((m.logX && bx0 <= 0) || bx0 >= bx1) continue;
+            const rawLo = Math.min(p[1], baseY), rawHi = Math.max(p[1], baseY);
+            if (rawHi < yr[0] || rawLo > yr[1]) continue;
+            const by0 = clamp(rawLo, yr[0], yr[1]), by1 = clamp(rawHi, yr[0], yr[1]);
+            if (by0 >= by1) continue;
+            const fx0 = dataToFrac(bx0, xr, m.logX), fx1 = dataToFrac(bx1, xr, m.logX);
+            const fy0 = dataToFrac(by0, yr, m.logY), fy1 = dataToFrac(by1, yr, m.logY);
+            if (fx0 === null || fx1 === null || fy0 === null || fy1 === null) continue;
+            const sx0 = x0 + fx0 * pw, sx1 = x0 + fx1 * pw;
+            const sy0 = y0 + (1 - fy1) * ph, sy1 = y0 + (1 - fy0) * ph;
+            const col = p[3] || s.color;
+            parts.push(`<rect x="${sx0.toFixed(2)}" y="${sy0.toFixed(2)}" width="${Math.max(1, sx1 - sx0).toFixed(2)}" height="${Math.max(1, sy1 - sy0).toFixed(2)}" fill="${col}"/>`);
+          }
+          drawErrBars(s);
+          continue;
+        }
+
+        drawErrBars(s);
         if (s.kind === "line") {
           let d = "", penDown = false;
           for (const p of s.pts) {
@@ -879,24 +1041,54 @@ const JS_RUNTIME: &str = r#"
       }
       parts.push(`</g>`);
 
-      // Legend box (upper-right)
+      // Legend box (respecting legendPos, actual font metrics, clamping & truncation)
       const labeled = m.seriesDefs.filter((s) => s.label && s.label.length > 0);
-      if (labeled.length > 0) {
-        const maxLen = Math.max(...labeled.map((s) => s.label.length));
-        const lw = Math.max(90, maxLen * 6.8 + 36);
-        const lh = labeled.length * 18 + 10;
-        const lx = x1 - lw - 8, ly = y0 + 8;
-        parts.push(`<rect x="${lx}" y="${ly}" width="${lw}" height="${lh}" rx="3" fill="${THEME.legendBg}" stroke="${THEME.legendBorder}" stroke-width="1"/>`);
-        labeled.forEach((s, i) => {
-          const rowY = ly + 14 + i * 18;
-          if (s.kind === "line") {
-            parts.push(`<line x1="${lx + 8}" y1="${rowY - 4}" x2="${lx + 24}" y2="${rowY - 4}" stroke="${s.color}" stroke-width="${s.size}"/>`);
-          } else if (s.filled) {
-            parts.push(`<circle cx="${lx + 16}" cy="${rowY - 4}" r="${Math.min(5, Math.max(2.5, s.size))}" fill="${s.color}"/>`);
-          } else {
-            parts.push(`<circle cx="${lx + 16}" cy="${rowY - 4}" r="${Math.min(5, Math.max(2.5, s.size))}" fill="none" stroke="${s.color}" stroke-width="1.8"/>`);
+      if (labeled.length > 0 && m.legendPos !== "hidden") {
+        const padX = 10, padY = 6, swatchW = 16, gap = 8, rowH = 18;
+        const maxBoxW = Math.max(60, (x1 - x0) - 16);
+        const maxTextW = Math.max(20, maxBoxW - 2 * padX - swatchW - gap);
+        const maxRows = Math.max(1, Math.floor(((y1 - y0) - 16 - 2 * padY) / rowH));
+        const rows = [];
+        if (labeled.length <= maxRows) {
+          for (const s of labeled) {
+            const fitted = fitLegendText(s.label, maxTextW);
+            rows.push({ kind: s.kind, color: s.color, size: s.size, filled: s.filled, label: fitted.text, tw: fitted.width, hasSwatch: true });
           }
-          parts.push(`<text x="${lx + 30}" y="${rowY}" fill="${THEME.fg}" font-size="11.5">${escXml(s.label)}</text>`);
+        } else {
+          const keep = maxRows - 1;
+          for (let i = 0; i < keep; i++) {
+            const s = labeled[i];
+            const fitted = fitLegendText(s.label, maxTextW);
+            rows.push({ kind: s.kind, color: s.color, size: s.size, filled: s.filled, label: fitted.text, tw: fitted.width, hasSwatch: true });
+          }
+          const summary = fitLegendText(`… (+${labeled.length - keep} more)`, Math.max(20, maxBoxW - 2 * padX));
+          rows.push({ label: summary.text, tw: summary.width, hasSwatch: false });
+        }
+        const contentW = Math.max(...rows.map((r) => (r.hasSwatch ? swatchW + gap + r.tw + 4 : r.tw + 4)));
+        const lw = Math.min(maxBoxW, Math.max(60, Math.ceil(2 * padX + contentW)));
+        const lh = 2 * padY + rows.length * rowH;
+        const rawLx = (m.legendPos === "ul" || m.legendPos === "ll") ? (x0 + 8) : (x1 - lw - 8);
+        const rawLy = (m.legendPos === "ll" || m.legendPos === "lr") ? (y1 - lh - 8) : (y0 + 8);
+        const lx = Math.max(x0 + 4, Math.min(Math.max(x0 + 4, x1 - lw - 4), rawLx));
+        const ly = Math.max(y0 + 4, Math.min(Math.max(y0 + 4, y1 - lh - 4), rawLy));
+        parts.push(`<rect x="${lx}" y="${ly}" width="${lw}" height="${lh}" rx="3" fill="${THEME.legendBg}" stroke="${THEME.legendBorder}" stroke-width="1"/>`);
+        rows.forEach((r, i) => {
+          const rowCy = ly + padY + i * rowH + rowH / 2;
+          const sx = lx + padX;
+          let textX = sx;
+          if (r.hasSwatch) {
+            if (r.kind === "line") {
+              parts.push(`<line x1="${sx}" y1="${rowCy}" x2="${sx + swatchW}" y2="${rowCy}" stroke="${r.color}" stroke-width="${Math.min(5, Math.max(1, r.size))}"/>`);
+            } else if (r.kind === "bars") {
+              parts.push(`<rect x="${sx}" y="${rowCy - 4.5}" width="${swatchW}" height="9" fill="${r.color}"/>`);
+            } else if (r.filled) {
+              parts.push(`<circle cx="${sx + swatchW / 2}" cy="${rowCy}" r="${Math.min(5, Math.max(2.5, r.size))}" fill="${r.color}"/>`);
+            } else {
+              parts.push(`<circle cx="${sx + swatchW / 2}" cy="${rowCy}" r="${Math.min(5, Math.max(2.5, r.size))}" fill="none" stroke="${r.color}" stroke-width="1.8"/>`);
+            }
+            textX = sx + swatchW + gap;
+          }
+          parts.push(`<text x="${textX}" y="${rowCy}" dominant-baseline="central" fill="${THEME.fg}" font-size="11.5" font-family="${escXml(LEGEND_FONT_FAMILY)}">${escXml(r.label)}</text>`);
         });
       }
 
@@ -1229,14 +1421,40 @@ const JS_RUNTIME: &str = r#"
       }
       ctx.stroke();
 
-      ctx.fillStyle = THEME.fg;
-      ctx.font = "13px sans-serif";
-      ctx.textAlign = "left";
-      if (m.xl) { const p = project(x1, y0, z0, bds); ctx.fillText(` ${m.xl}`, p[0], p[1]); }
-      if (m.yl) { const p = project(x0, y1, z0, bds); ctx.fillText(` ${m.yl}`, p[0], p[1]); }
-      if (m.zl) { const p = project(x0, y0, z1, bds); ctx.fillText(` ${m.zl}`, p[0], p[1]); }
-
-      const markers = [];
+      const primitives = [];
+      for (const sf of (m.surfaces || [])) {
+        let qIdx = 0;
+        for (let iy = 0; iy < sf.ny - 1; iy++) {
+          const sy0 = sf.ys[iy], sy1 = sf.ys[iy + 1];
+          for (let ix = 0; ix < sf.nx - 1; ix++) {
+            const col = sf.colors[qIdx++];
+            const sx0 = sf.xs[ix], sx1 = sf.xs[ix + 1];
+            const z00 = sf.zs[iy * sf.nx + ix];
+            const z10 = sf.zs[iy * sf.nx + ix + 1];
+            const z11 = sf.zs[(iy + 1) * sf.nx + ix + 1];
+            const z01 = sf.zs[(iy + 1) * sf.nx + ix];
+            if (z00 === null || z10 === null || z11 === null || z01 === null) continue;
+            const qxMin = Math.min(sx0, sx1), qxMax = Math.max(sx0, sx1);
+            const qyMin = Math.min(sy0, sy1), qyMax = Math.max(sy0, sy1);
+            const qzMin = Math.min(z00, z10, z11, z01), qzMax = Math.max(z00, z10, z11, z01);
+            if (qxMax < x0 || qxMin > x1 || qyMax < y0 || qyMin > y1 || qzMax < z0 || qzMin > z1) continue;
+            const cl = (px, py, pz) => [clamp(px, x0, x1), clamp(py, y0, y1), clamp(pz, z0, z1)];
+            const rawCorners = [
+              cl(sx0, sy0, z00), cl(sx1, sy0, z10),
+              cl(sx1, sy1, z11), cl(sx0, sy1, z01)
+            ];
+            const projCorners = rawCorners.map(([px, py, pz]) => project(px, py, pz, bds));
+            const cx = 0.25 * (rawCorners[0][0] + rawCorners[1][0] + rawCorners[2][0] + rawCorners[3][0]);
+            const cy = 0.25 * (rawCorners[0][1] + rawCorners[1][1] + rawCorners[2][1] + rawCorners[3][1]);
+            const cz = 0.25 * (rawCorners[0][2] + rawCorners[1][2] + rawCorners[2][2] + rawCorners[3][2]);
+            const cd = project(cx, cy, cz, bds)[2];
+            primitives.push({
+              kind: "quad", d: cd, pts: projCorners, c: col,
+              alpha: sf.alpha, wf: sf.wireframe
+            });
+          }
+        }
+      }
       for (const s of m.series) {
         if (s.kind === "line") {
           ctx.strokeStyle = s.color;
@@ -1257,12 +1475,13 @@ const JS_RUNTIME: &str = r#"
             prev = pt;
           }
           ctx.stroke();
-        } else {
+        } else if (s.kind === "scatter") {
           for (const pt of s.pts) {
             if (!pt) continue;
             if (pt[0] < x0 || pt[0] > x1 || pt[1] < y0 || pt[1] > y1 || pt[2] < z0 || pt[2] > z1) continue;
             const pr = project(pt[0], pt[1], pt[2], bds);
-            markers.push({
+            primitives.push({
+              kind: "marker",
               x: pr[0], y: pr[1], d: pr[2],
               r: pt[4] !== null ? pt[4] : s.size,
               c: pt[3] || s.color,
@@ -1271,12 +1490,208 @@ const JS_RUNTIME: &str = r#"
           }
         }
       }
-      markers.sort((a, b) => b.d - a.d);
-      for (const mk of markers) {
-        ctx.beginPath();
-        ctx.arc(mk.x, mk.y, mk.r, 0, Math.PI * 2);
-        if (mk.filled) { ctx.fillStyle = mk.c; ctx.fill(); }
-        else { ctx.strokeStyle = mk.c; ctx.lineWidth = 2; ctx.stroke(); }
+      primitives.sort((a, b) => b.d - a.d);
+      for (const pr of primitives) {
+        if (pr.kind === "quad") {
+          ctx.save();
+          ctx.globalAlpha = pr.alpha;
+          ctx.fillStyle = pr.c;
+          ctx.beginPath();
+          ctx.moveTo(pr.pts[0][0], pr.pts[0][1]);
+          ctx.lineTo(pr.pts[1][0], pr.pts[1][1]);
+          ctx.lineTo(pr.pts[2][0], pr.pts[2][1]);
+          ctx.lineTo(pr.pts[3][0], pr.pts[3][1]);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+          if (pr.wf) {
+            ctx.save();
+            ctx.globalAlpha = 0.25;
+            ctx.strokeStyle = THEME.fg;
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
+            ctx.restore();
+          }
+        } else {
+          ctx.beginPath();
+          ctx.arc(pr.x, pr.y, pr.r, 0, Math.PI * 2);
+          if (pr.filled) { ctx.fillStyle = pr.c; ctx.fill(); }
+          else { ctx.strokeStyle = pr.c; ctx.lineWidth = 2; ctx.stroke(); }
+        }
+      }
+
+      // Dynamic outer-axis labels drawn after 3D geometry so rotation keeps them on outer faces
+      const axisTexts = [m.xl, m.yl, m.zl];
+      if (axisTexts.some(Boolean)) {
+        const mins = [x0, y0, z0], maxs = [x1, y1, z1];
+        const baseDepth = project(mins[0], mins[1], mins[2], bds)[2];
+        const panelConst = [mins[0], mins[1], mins[2]];
+        for (let p = 0; p < 3; p++) {
+          const flipped = [...mins];
+          flipped[p] = maxs[p];
+          if (baseDepth < project(flipped[0], flipped[1], flipped[2], bds)[2]) {
+            panelConst[p] = maxs[p];
+          }
+        }
+        const cubeCenter = project(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1), bds);
+        const titleTop = m.title ? 34 : 10;
+        ctx.fillStyle = THEME.fg;
+        ctx.font = "13px sans-serif";
+
+        for (let axisIdx = 0; axisIdx < 3; axisIdx++) {
+          const labelText = axisTexts[axisIdx];
+          if (!labelText) continue;
+
+          let bestDSum = Infinity, bestYSum = Infinity;
+          let bestS = null, bestE = null;
+          for (let panelAxis = 0; panelAxis < 3; panelAxis++) {
+            if (panelAxis === axisIdx) continue;
+            const otherAxis = 3 - axisIdx - panelAxis;
+            for (const otherVal of [mins[otherAxis], maxs[otherAxis]]) {
+              const s = [...mins];
+              s[panelAxis] = panelConst[panelAxis];
+              s[otherAxis] = otherVal;
+              const e = [...s];
+              s[axisIdx] = mins[axisIdx];
+              e[axisIdx] = maxs[axisIdx];
+              const ps = project(s[0], s[1], s[2], bds);
+              const pe = project(e[0], e[1], e[2], bds);
+              const dSum = ps[2] + pe[2];
+              const ySum = ps[1] + pe[1];
+              if (dSum < bestDSum - 1e-5 || (Math.abs(dSum - bestDSum) <= 1e-5 && ySum < bestYSum)) {
+                bestDSum = dSum;
+                bestYSum = ySum;
+                bestS = ps;
+                bestE = pe;
+              }
+            }
+          }
+
+          if (!bestS || !bestE) continue;
+          const mx = 0.5 * (bestS[0] + bestE[0]), my = 0.5 * (bestS[1] + bestE[1]);
+          const outX = mx - cubeCenter[0], outY = my - cubeCenter[1];
+          const ex = bestE[0] - bestS[0], ey = bestE[1] - bestS[1];
+          const edgeLen = Math.hypot(ex, ey);
+          let nx, ny;
+          if (edgeLen >= 12) {
+            const cxN = -ey / edgeLen, cyN = ex / edgeLen;
+            if (cxN * outX + cyN * outY >= 0) { nx = cxN; ny = cyN; }
+            else { nx = -cxN; ny = -cyN; }
+          } else {
+            const outLen = Math.hypot(outX, outY);
+            if (outLen > 1e-6) { nx = outX / outLen; ny = outY / outLen; }
+            else { nx = 0; ny = 1; }
+          }
+
+          let lx = mx + nx * 20;
+          let ly = my + ny * 18;
+          let align = "center", base = "middle";
+          if (Math.abs(nx) > 0.45) {
+            align = nx > 0 ? "left" : "right";
+            base = ny > 0.45 ? "top" : (ny < -0.45 ? "bottom" : "middle");
+          } else {
+            align = "center";
+            base = ny >= 0 ? "top" : "bottom";
+          }
+
+          const tw = ctx.measureText(labelText).width;
+          const th = 14;
+          if (align === "left") lx = clamp(lx, 8, Math.max(8, cv.width - 8 - tw));
+          else if (align === "right") lx = clamp(lx, Math.min(cv.width - 8, 8 + tw), cv.width - 8);
+          else lx = clamp(lx, Math.min(cv.width - 8, 8 + tw / 2), Math.max(8, cv.width - 8 - tw / 2));
+
+          if (base === "top") ly = clamp(ly, titleTop, Math.max(titleTop, cv.height - 8 - th));
+          else if (base === "bottom") ly = clamp(ly, Math.min(cv.height - 8, titleTop + th), cv.height - 8);
+          else ly = clamp(ly, Math.min(cv.height - 8, titleTop + th / 2), Math.max(titleTop, cv.height - 8 - th / 2));
+
+          ctx.textAlign = align;
+          ctx.textBaseline = base;
+          ctx.fillText(labelText, lx, ly);
+        }
+        ctx.textBaseline = "alphabetic";
+      }
+
+      // 3D Legend (respecting legendPos, actual Canvas font metrics, clamping & truncation)
+      const items3D = [
+        ...(m.surfaces || []).filter((sf) => sf.label).map((sf) => ({ label: sf.label, kind: "surface", color: sf.swatch })),
+        ...m.series.filter((s) => s.label).map((s) => ({ label: s.label, kind: s.kind, color: s.color, size: s.size, filled: s.filled }))
+      ];
+      if (items3D.length > 0 && m.legendPos !== "hidden") {
+        ctx.font = LEGEND_FONT;
+        const padX = 10, padY = 6, swatchW = 16, gap = 8, rowH = 18;
+        const maxBoxW = Math.max(60, cv.width - 24);
+        const maxTextW = Math.max(20, maxBoxW - 2 * padX - swatchW - gap);
+        const maxRows = Math.max(1, Math.floor((cv.height - 24 - 2 * padY) / rowH));
+        const rows3D = [];
+        const measure3D = (txt) => ctx.measureText(txt).width;
+        const fit3D = (txt, limitW) => {
+          const fw = measure3D(txt);
+          if (fw <= limitW) return { text: txt, width: fw };
+          const chars = Array.from(txt);
+          while (chars.length > 0) {
+            chars.pop();
+            const cand = chars.join("") + "…";
+            const w = measure3D(cand);
+            if (w <= limitW) return { text: cand, width: w };
+          }
+          return { text: "…", width: Math.min(limitW, measure3D("…")) };
+        };
+        if (items3D.length <= maxRows) {
+          for (const it of items3D) {
+            const fitted = fit3D(it.label, maxTextW);
+            rows3D.push({ kind: it.kind, color: it.color, size: it.size, filled: it.filled, label: fitted.text, tw: fitted.width, hasSwatch: true });
+          }
+        } else {
+          const keep = maxRows - 1;
+          for (let i = 0; i < keep; i++) {
+            const it = items3D[i];
+            const fitted = fit3D(it.label, maxTextW);
+            rows3D.push({ kind: it.kind, color: it.color, size: it.size, filled: it.filled, label: fitted.text, tw: fitted.width, hasSwatch: true });
+          }
+          const summary = fit3D(`… (+${items3D.length - keep} more)`, Math.max(20, maxBoxW - 2 * padX));
+          rows3D.push({ label: summary.text, tw: summary.width, hasSwatch: false });
+        }
+        const contentW = Math.max(...rows3D.map((r) => (r.hasSwatch ? swatchW + gap + r.tw + 4 : r.tw + 4)));
+        const lw = Math.min(maxBoxW, Math.max(60, Math.ceil(2 * padX + contentW)));
+        const lh = 2 * padY + rows3D.length * rowH;
+        const rawLx = (m.legendPos === "ul" || m.legendPos === "ll") ? 12 : (cv.width - lw - 12);
+        const rawLy = (m.legendPos === "ll" || m.legendPos === "lr") ? (cv.height - lh - 12) : 12;
+        const lx = Math.max(6, Math.min(Math.max(6, cv.width - lw - 6), rawLx));
+        const ly = Math.max(6, Math.min(Math.max(6, cv.height - lh - 6), rawLy));
+        ctx.fillStyle = THEME.legendBg;
+        ctx.strokeStyle = THEME.legendBorder;
+        ctx.lineWidth = 1;
+        ctx.fillRect(lx, ly, lw, lh);
+        ctx.strokeRect(lx, ly, lw, lh);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        rows3D.forEach((it, i) => {
+          const rowCy = ly + padY + i * rowH + rowH / 2;
+          const sx = lx + padX;
+          let textX = sx;
+          if (it.hasSwatch) {
+            if (it.kind === "surface") {
+              ctx.fillStyle = it.color;
+              ctx.fillRect(sx, rowCy - 4.5, swatchW, 9);
+            } else if (it.kind === "line") {
+              ctx.strokeStyle = it.color;
+              ctx.lineWidth = Math.min(5, Math.max(1, it.size));
+              ctx.beginPath();
+              ctx.moveTo(sx, rowCy);
+              ctx.lineTo(sx + swatchW, rowCy);
+              ctx.stroke();
+            } else {
+              ctx.beginPath();
+              ctx.arc(sx + swatchW / 2, rowCy, Math.min(5, Math.max(2.5, it.size)), 0, Math.PI * 2);
+              if (it.filled) { ctx.fillStyle = it.color; ctx.fill(); }
+              else { ctx.strokeStyle = it.color; ctx.lineWidth = 1.8; ctx.stroke(); }
+            }
+            textX = sx + swatchW + gap;
+          }
+          ctx.fillStyle = THEME.fg;
+          ctx.fillText(it.label, textX, rowCy);
+        });
+        ctx.textBaseline = "alphabetic";
       }
     };
 
@@ -1319,7 +1734,7 @@ const JS_RUNTIME: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Point3D, PointData, Series, Series3D};
+    use crate::model::{ColorMap, Point3D, PointData, Series, Series3D, Surface3D};
 
     #[test]
     fn base64_encoder_matches_rfc4648_test_vectors() {
@@ -1344,6 +1759,7 @@ mod tests {
     fn render_multi_chart_html_embeds_2d_3d_and_image_tiles_cleanly() {
         let chart_2d = GridItem::from(
             SingleChart::new("Decay </script> Test")
+                .add_series(Series::histogram("Bins", &[1.0, 1.5, 2.0, 2.2], 2, None))
                 .add_series(
                     Series::new(
                         "Counts",
@@ -1358,23 +1774,30 @@ mod tests {
                         PointData::new(2.0, 25.0).with_y_err(5.0),
                     ]),
                 )
+                .with_legend_position(LegendPosition::Hidden)
                 .x_label("Time")
                 .y_label("Counts")
                 .with_linked_x_group("g1"),
         );
 
         let chart_3d = GridItem::from(
-            Chart3D::new("Helix 3D").add_series(
-                Series3D::new(
-                    "pts",
-                    SeriesStyle::Scatter {
-                        radius: 4,
-                        filled: true,
-                        color: None,
-                    },
+            Chart3D::new("Helix 3D")
+                .add_surface(
+                    Surface3D::from_fn("Wave", (-1.0, 1.0), (-1.0, 1.0), 4, 4, |x, y| x + y)
+                        .with_colormap(ColorMap::Plasma),
                 )
-                .with_points([Point3D::new(0.0, 1.0, 2.0), Point3D::new(1.0, 2.0, 3.0)]),
-            ),
+                .add_series(
+                    Series3D::new(
+                        "pts",
+                        SeriesStyle::Scatter {
+                            radius: 4,
+                            filled: true,
+                            color: None,
+                        },
+                    )
+                    .with_points([Point3D::new(0.0, 1.0, 2.0), Point3D::new(1.0, 2.0, 3.0)]),
+                )
+                .with_legend_position(LegendPosition::UpperLeft),
         );
 
         let image = GridItem::from(
@@ -1400,8 +1823,12 @@ mod tests {
             },
         ];
 
-        let html = render_multi_chart_html("Report <1>", &inputs, 15, 15, ChartTheme::dark());
+        let html = render_multi_chart_html("Report <1>", &inputs, (3, 1), 15, 15, ChartTheme::dark());
         assert!(html.contains("<title>Report &lt;1&gt;</title>"));
+        assert!(html.contains("grid-template-columns: repeat(1, minmax(0, 1fr))"));
+        assert!(html.contains("\"legendPos\":\"hidden\""));
+        assert!(html.contains("\"kind\":\"bars\""));
+        assert!(html.contains("\"surfaces\":[{"));
         assert!(html.contains("<svg"));
         assert!(html.contains("canvas-3d"));
         assert!(html.contains("canvas-img"));

@@ -326,11 +326,11 @@ impl GridTile {
         let GridItem::Chart(chart) = &self.item else {
             return None;
         };
-        let (left, top, bottom) = plot_margins_2d(chart);
-        let plot_x0 = bounds.x + left as f32;
-        let plot_y0 = bounds.y + top as f32;
-        let plot_w = (bounds.width - left as f32).max(1.0);
-        let plot_h = (bounds.height - top as f32 - bottom as f32).max(1.0);
+        let margins = plot_margins_2d(chart);
+        let plot_x0 = bounds.x + margins.left as f32;
+        let plot_y0 = bounds.y + margins.top as f32;
+        let plot_w = (bounds.width - margins.left as f32 - margins.right as f32).max(1.0);
+        let plot_h = (bounds.height - margins.top as f32 - margins.bottom as f32).max(1.0);
         Some((plot_x0, plot_y0, plot_w, plot_h))
     }
 
@@ -441,11 +441,11 @@ impl GridTile {
         let GridItem::Chart(chart) = &self.item else {
             return None;
         };
-        let (left, top, bottom) = plot_margins_2d(chart);
-        let plot_x0 = left as f32;
-        let plot_y0 = top as f32;
-        let plot_w = (bounds.width - left as f32).max(1.0);
-        let plot_h = (bounds.height - top as f32 - bottom as f32).max(1.0);
+        let margins = plot_margins_2d(chart);
+        let plot_x0 = margins.left as f32;
+        let plot_y0 = margins.top as f32;
+        let plot_w = (bounds.width - margins.left as f32 - margins.right as f32).max(1.0);
+        let plot_h = (bounds.height - margins.top as f32 - margins.bottom as f32).max(1.0);
         Some((plot_x0, plot_y0, plot_w, plot_h))
     }
 }
@@ -540,28 +540,49 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
             if size.width >= MIN_TILE_PX as f32
                 && size.height >= MIN_TILE_PX as f32
                 && let GridItem::Chart(chart) = &self.tile.item
-                && let Some(y_lab) = &chart.y_axis_label
-                && !y_lab.is_empty()
             {
-                let (_, top, bottom) = plot_margins_2d(chart);
-                let plot_y0 = top as f32;
-                let plot_h = (size.height - plot_y0 - bottom as f32).max(0.0);
+                let margins = plot_margins_2d(chart);
+                let plot_y0 = margins.top as f32;
+                let plot_h = (size.height - plot_y0 - margins.bottom as f32).max(0.0);
                 let center_y = plot_y0 + plot_h * 0.5;
                 let [fr, fg, fb] = self.theme.foreground;
 
-                frame.with_save(|frame| {
-                    frame.translate(iced::Vector::new(11.0, center_y));
-                    frame.rotate(-std::f32::consts::FRAC_PI_2);
-                    frame.fill_text(canvas::Text {
-                        content: y_lab.clone(),
-                        position: Point::ORIGIN,
-                        color: Color::from_rgb8(fr, fg, fb),
-                        size: iced::Pixels(15.0),
-                        align_x: iced::widget::text::Alignment::Center,
-                        align_y: iced::alignment::Vertical::Center,
-                        ..canvas::Text::default()
+                if let Some(y_lab) = &chart.y_axis_label
+                    && !y_lab.is_empty()
+                {
+                    frame.with_save(|frame| {
+                        frame.translate(iced::Vector::new(11.0, center_y));
+                        frame.rotate(-std::f32::consts::FRAC_PI_2);
+                        frame.fill_text(canvas::Text {
+                            content: y_lab.clone(),
+                            position: Point::ORIGIN,
+                            color: Color::from_rgb8(fr, fg, fb),
+                            size: iced::Pixels(15.0),
+                            align_x: iced::widget::text::Alignment::Center,
+                            align_y: iced::alignment::Vertical::Center,
+                            ..canvas::Text::default()
+                        });
                     });
-                });
+                }
+
+                if chart.has_secondary_y()
+                    && let Some(y2_lab) = chart.y2_axis_label()
+                    && !y2_lab.is_empty()
+                {
+                    frame.with_save(|frame| {
+                        frame.translate(iced::Vector::new(size.width - 11.0, center_y));
+                        frame.rotate(std::f32::consts::FRAC_PI_2);
+                        frame.fill_text(canvas::Text {
+                            content: y2_lab.to_owned(),
+                            position: Point::ORIGIN,
+                            color: Color::from_rgb8(fr, fg, fb),
+                            size: iced::Pixels(15.0),
+                            align_x: iced::widget::text::Alignment::Center,
+                            align_y: iced::alignment::Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+                    });
+                }
             }
         })
     }

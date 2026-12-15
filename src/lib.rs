@@ -37,15 +37,23 @@
 //!     samples automatically with [`Series::histogram`].
 //!   - **Legend positioning:** Place or hide legends per chart with [`SingleChart::with_legend_position`]
 //!     and [`LegendPosition`] (`UpperLeft`, `UpperRight`, `LowerLeft`, `LowerRight`, `Hidden`).
+//!   - **Secondary right Y axis:** Bind any series to the right Y axis with
+//!     [`Series::on_secondary_y_axis`] ([`YAxis::Secondary`]) with independent linear/logarithmic
+//!     scaling, manual or auto bounds, right margin tuning (`with_y2_label_area_size`), rotated
+//!     right axis label (`y2_label`), and unified legend & hover tooltips.
+//!   - **Custom tick formatters ([`TickFormat`]):** Format 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`)
+//!     ticks and tooltips with fixed decimals, scientific notation, unit suffixes, SI prefixes,
+//!     percentages, elapsed/UTC timestamps ([`TimeFormat`]), or custom closures.
 //!   - **Rotated Y-axis labels & configurable margins:** Y-axis descriptions are rendered rotated
 //!     −90° directly on the `iced` canvas, and label margins can be tuned per chart with
-//!     [`SingleChart::with_y_label_area_size`] and [`SingleChart::with_x_label_area_size`].
+//!     [`SingleChart::with_y_label_area_size`], [`SingleChart::with_y2_label_area_size`], and
+//!     [`SingleChart::with_x_label_area_size`].
 //! - **Interactive 3D charts ([`Chart3D`]):** Back-to-front painter-sorted 3D scatter plots,
 //!   3D polylines, and Z-colormapped height-field meshes ([`Surface3D`] with [`ColorMap`]
 //!   `Viridis`, `Plasma`, `Turbo`, `Grayscale`) with built-in per-tile mouse interaction (left-drag
 //!   to rotate, right/middle/`Shift`+left-drag to pan in camera screen space, scroll wheel to zoom
-//!   with 3D box clipping, double-click to reset), configurable [`LegendPosition`], and programmatic
-//!   camera controls on [`MultiChart`].
+//!   with 3D box clipping, double-click to reset), per-axis [`TickFormat`], configurable
+//!   [`LegendPosition`], and programmatic camera controls on [`MultiChart`].
 //! - **Manual grid layout & direct image/vector export:** Override automatic near-square grid sizing
 //!   with [`MultiChart::with_columns`] or [`MultiChart::with_grid`], and export any grid directly to
 //!   SVG, PNG, static GIF, or turntable-animated GIF via [`MultiChart::export`] and [`ExportFormat`].
@@ -205,7 +213,7 @@
 //!
 //! ## Runnable Repository Examples
 //!
-//! All 10 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
+//! All 11 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
 //!
 //! | Command | Highlights |
 //! | :--- | :--- |
@@ -219,6 +227,7 @@
 //! | `cargo run --example browser_export` | Non-blocking self-contained HTML5/SVG dashboard export via [`MultiChart::show_in_browser`] (2D linked charts, 3D helix, RGB8 image). |
 //! | `cargo run --example nonmodal_session` | Multiple independent non-modal native `iced` plot windows opened and streamed live from a worker thread via [`run_session`]. |
 //! | `cargo run --example surface_and_bars` | 2×2 manual grid showcasing [`Series::histogram`], [`SeriesStyle::Bars`] with error bars, [`LegendPosition`], Z-colormapped [`Surface3D`] meshes, and [`MultiChart::export`] to SVG/PNG/animated GIF. |
+//! | `cargo run --example dual_axis_and_ticks` | Dual-Y reactor & Bode plots (`YAxis::Secondary`) paired with SI, unit, and `HH:MM:SS` [`TickFormat`] axes across 2D and 3D charts. |
 
 #![warn(missing_docs)]
 
@@ -257,10 +266,10 @@ pub use error::CartesiusError;
 /// Output file format for [`MultiChart::export`].
 pub use export::ExportFormat;
 
-/// Core 2D/3D chart, series, point, surface, legend, and raw RGB8 image data types.
+/// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8 image data types.
 pub use model::{
     Chart3D, ColorMap, GridItem, LegendPosition, Point3D, PointData, RawImage, Series, Series3D,
-    SeriesStyle, SingleChart, Surface3D, expected_rgb_len,
+    SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis, expected_rgb_len,
 };
 
 /// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.

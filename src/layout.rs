@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Chart3D, Point3D, PointData, Series, SeriesStyle, SingleChart};
+use crate::model::{Chart3D, Point3D, PointData, Series, SeriesStyle, SingleChart, YAxis};
 
 /// A `(min, max)` coordinate interval for a single axis.
 pub(crate) type AxisBounds = (f32, f32);
@@ -115,34 +115,43 @@ pub(crate) fn infer_bar_width(series: &Series) -> f32 {
     }
 }
 
-/// Computes auto-scaled bounds for a 2D chart, respecting logarithmic axes, vertical error bars,
-/// and bar chart widths/baselines.
+/// Computes auto-scaled `(x, y_primary, y_secondary)` bounds for a 2D chart, respecting
+/// logarithmic axes, vertical error bars, bar chart widths/baselines, and primary/secondary Y-axis
+/// series assignments.
 ///
-/// Only scans axes that have at least one unset manual bound (`x_min`/`x_max` or `y_min`/`y_max`).
-/// Valid positive `y_err` values expand the Y range to `[y - y_err, y + y_err]`, while guarding
-/// logarithmic Y axes against `y - y_err <= 0.0` so `pad_axis` never falls back to `(0.1, 10.0)`.
-/// For [`SeriesStyle::Bars`], horizontal bounds expand by `± bar_width / 2` so outer bars stay
-/// completely visible, and linear Y bounds include the `0.0` baseline.
+/// Only scans axes that have at least one unset manual bound. Horizontal X bounds aggregate all
+/// valid points across both [`YAxis::Primary`] and [`YAxis::Secondary`] series; vertical bounds are
+/// accumulated independently per Y axis (`y_primary` vs. `y_secondary`).
 #[must_use]
-pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Option<AxisBounds>) {
+pub(crate) fn bounds_for_chart_dual(
+    chart: &SingleChart,
+) -> (Option<AxisBounds>, Option<AxisBounds>, Option<AxisBounds>) {
     let need_x = chart.x_min().is_none() || chart.x_max().is_none();
-    let need_y = chart.y_min().is_none() || chart.y_max().is_none();
+    let need_y1 = chart.y_min().is_none() || chart.y_max().is_none();
+    let need_y2 = chart.has_secondary_y() && (chart.y2_min().is_none() || chart.y2_max().is_none());
 
-    if !need_x && !need_y {
-        return (None, None);
+    if !need_x && !need_y1 && !need_y2 {
+        return (None, None, None);
     }
 
     let log_x = chart.log_x();
-    let log_y = chart.log_y();
+    let log_y1 = chart.log_y();
+    let log_y2 = chart.log_y2();
 
     let mut xmin = f32::INFINITY;
     let mut xmax = f32::NEG_INFINITY;
-    let mut ymin = f32::INFINITY;
-    let mut ymax = f32::NEG_INFINITY;
+    let mut y1min = f32::INFINITY;
+    let mut y1max = f32::NEG_INFINITY;
+    let mut y2min = f32::INFINITY;
+    let mut y2max = f32::NEG_INFINITY;
     let mut has_x = false;
-    let mut has_y = false;
+    let mut has_y1 = false;
+    let mut has_y2 = false;
 
     for series in &chart.series {
+        let is_sec = series.y_axis() == YAxis::Secondary;
+        let eff_log_y = if is_sec { log_y2 } else { log_y1 };
+        let need_series_y = if is_sec { need_y2 } else { need_y1 };
         let is_bars = matches!(series.style, SeriesStyle::Bars { .. });
         let half_w = if is_bars {
             infer_bar_width(series) * 0.5
@@ -155,7 +164,7 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
             if !p.x.is_finite() || !p.y.is_finite() {
                 continue;
             }
-            if (log_x && p.x <= 0.0) || (log_y && p.y <= 0.0) {
+            if (log_x && p.x <= 0.0) || (eff_log_y && p.y <= 0.0) {
                 continue;
             }
             series_has_finite = true;
@@ -171,12 +180,12 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
                 }
                 has_x = true;
             }
-            if need_y {
+            if need_series_y {
                 let err = p.y_err.filter(|e| e.is_finite() && *e > 0.0);
                 let y_lo = match err {
                     Some(e) => {
                         let low = p.y - e;
-                        if low.is_finite() && (!log_y || low > 0.0) {
+                        if low.is_finite() && (!eff_log_y || low > 0.0) {
                             low
                         } else {
                             p.y
@@ -191,21 +200,33 @@ pub(crate) fn bounds_for_chart(chart: &SingleChart) -> (Option<AxisBounds>, Opti
                     }
                     None => p.y,
                 };
-                ymin = ymin.min(y_lo);
-                ymax = ymax.max(y_hi);
-                has_y = true;
+                if is_sec {
+                    y2min = y2min.min(y_lo);
+                    y2max = y2max.max(y_hi);
+                    has_y2 = true;
+                } else {
+                    y1min = y1min.min(y_lo);
+                    y1max = y1max.max(y_hi);
+                    has_y1 = true;
+                }
             }
         }
 
-        if is_bars && series_has_finite && need_y && !log_y {
-            ymin = ymin.min(0.0);
-            ymax = ymax.max(0.0);
+        if is_bars && series_has_finite && need_series_y && !eff_log_y {
+            if is_sec {
+                y2min = y2min.min(0.0);
+                y2max = y2max.max(0.0);
+            } else {
+                y1min = y1min.min(0.0);
+                y1max = y1max.max(0.0);
+            }
         }
     }
 
     let x_bounds = has_x.then(|| pad_axis(xmin, xmax, log_x));
-    let y_bounds = has_y.then(|| pad_axis(ymin, ymax, log_y));
-    (x_bounds, y_bounds)
+    let y1_bounds = has_y1.then(|| pad_axis(y1min, y1max, log_y1));
+    let y2_bounds = has_y2.then(|| pad_axis(y2min, y2max, log_y2));
+    (x_bounds, y1_bounds, y2_bounds)
 }
 
 /// Interactive 2D viewport transform storing normalized pan offsets and per-axis zoom factors.
@@ -290,38 +311,71 @@ pub(crate) fn resolve_2d_bounds(chart: &SingleChart) -> (AxisBounds, AxisBounds)
     resolve_2d_bounds_with_view(chart, View2DTransform::default())
 }
 
-/// Resolves final, validated X and Y axis bounds for a 2D chart with an interactive pan/zoom [`View2DTransform`].
+/// Resolves final, validated X and primary Y axis bounds for a 2D chart with an interactive
+/// pan/zoom [`View2DTransform`].
 #[must_use]
 pub(crate) fn resolve_2d_bounds_with_view(
     chart: &SingleChart,
     view: View2DTransform,
 ) -> (AxisBounds, AxisBounds) {
-    let (auto_x, auto_y) = bounds_for_chart(chart);
+    let (x_range, y1_range, _) = resolve_2d_bounds_dual_with_view(chart, view);
+    (x_range, y1_range)
+}
+
+/// Resolves final, validated `(x_range, y1_range, y2_range)` bounds for a 2D chart with an
+/// interactive pan/zoom [`View2DTransform`], transforming both Y axes proportionally.
+#[must_use]
+pub(crate) fn resolve_2d_bounds_dual_with_view(
+    chart: &SingleChart,
+    view: View2DTransform,
+) -> (AxisBounds, AxisBounds, Option<AxisBounds>) {
+    let (auto_x, auto_y1, auto_y2) = bounds_for_chart_dual(chart);
     let default_x = if chart.log_x() {
         (0.1, 10.0)
     } else {
         (0.0, 1.0)
     };
-    let default_y = if chart.log_y() {
+    let default_y1 = if chart.log_y() {
         (0.1, 10.0)
     } else {
         (0.0, 1.0)
     };
 
     let (auto_xmin, auto_xmax) = auto_x.unwrap_or(default_x);
-    let (auto_ymin, auto_ymax) = auto_y.unwrap_or(default_y);
+    let (auto_y1min, auto_y1max) = auto_y1.unwrap_or(default_y1);
 
     let xmin = chart.x_min().unwrap_or(auto_xmin);
     let xmax = chart.x_max().unwrap_or(auto_xmax);
-    let ymin = chart.y_min().unwrap_or(auto_ymin);
-    let ymax = chart.y_max().unwrap_or(auto_ymax);
+    let y1min = chart.y_min().unwrap_or(auto_y1min);
+    let y1max = chart.y_max().unwrap_or(auto_y1max);
 
     let base_x = sanitize_axis_range(xmin, xmax, chart.log_x(), default_x, "x");
-    let base_y = sanitize_axis_range(ymin, ymax, chart.log_y(), default_y, "y");
+    let base_y1 = sanitize_axis_range(y1min, y1max, chart.log_y(), default_y1, "y");
 
     let x_range = transform_axis_2d(base_x, view.pan_x, view.zoom_x, chart.log_x());
-    let y_range = transform_axis_2d(base_y, view.pan_y, view.zoom_y, chart.log_y());
-    (x_range, y_range)
+    let y1_range = transform_axis_2d(base_y1, view.pan_y, view.zoom_y, chart.log_y());
+
+    let y2_range = if chart.has_secondary_y() {
+        let default_y2 = if chart.log_y2() {
+            (0.1, 10.0)
+        } else {
+            (0.0, 1.0)
+        };
+        let (auto_y2min, auto_y2max) = auto_y2.unwrap_or(default_y2);
+        let y2min = chart.y2_min().unwrap_or(auto_y2min);
+        let y2max = chart.y2_max().unwrap_or(auto_y2max);
+        let base_y2 = sanitize_axis_range(y2min, y2max, chart.log_y2(), default_y2, "y2");
+        Some(transform_axis_2d(
+            base_y2,
+            view.pan_y,
+            view.zoom_y,
+            chart.log_y2(),
+        ))
+    } else {
+        None
+    };
+
+    (x_range, y1_range, y2_range)
 }
 
 /// Maps a normalized plot-area fraction `frac ∈ [0.0, 1.0]` to a data coordinate along `range`,
@@ -476,8 +530,10 @@ pub(crate) struct NearestPointMatch {
     pub series_label: String,
     /// Data X coordinate of the snapped point.
     pub x: f32,
-    /// Data Y coordinate of the snapped point.
+    /// Data Y coordinate of the snapped point (interpreted against `y_axis`).
     pub y: f32,
+    /// Axis assignment of the snapped series (`Primary` left vs. `Secondary` right).
+    pub y_axis: YAxis,
     /// Optional validated positive symmetric Y uncertainty (`± y_err`) of the snapped point.
     pub y_err: Option<f32>,
     /// Local tile X pixel coordinate of the snapped point.
@@ -503,7 +559,7 @@ pub(crate) fn find_nearest_point_2d(
     snap_radius_px: f32,
 ) -> Option<NearestPointMatch> {
     let (plot_x0, plot_y0, plot_w, plot_h) = plot_rect;
-    let (x_range, y_range) = resolve_2d_bounds_with_view(chart, view);
+    let (x_range, y1_range, y2_range_opt) = resolve_2d_bounds_dual_with_view(chart, view);
     let max_dist_sq = snap_radius_px * snap_radius_px;
 
     let mut best_dist_sq = max_dist_sq;
@@ -511,11 +567,16 @@ pub(crate) fn find_nearest_point_2d(
 
     for (k, series) in chart.series.iter().enumerate() {
         let series_rgb = crate::render_2d::series_rgb(series.style, k);
+        let y_axis = series.y_axis();
+        let (series_y_range, series_log_y) = match (y_axis, y2_range_opt) {
+            (YAxis::Secondary, Some(y2)) => (y2, chart.log_y2()),
+            _ => (y1_range, chart.log_y()),
+        };
         for p in series.points() {
             let Some(fx) = data_to_screen_frac(p.x, x_range, chart.log_x()) else {
                 continue;
             };
-            let Some(fy) = data_to_screen_frac(p.y, y_range, chart.log_y()) else {
+            let Some(fy) = data_to_screen_frac(p.y, series_y_range, series_log_y) else {
                 continue;
             };
 
@@ -536,6 +597,7 @@ pub(crate) fn find_nearest_point_2d(
                     series_label: series.label.clone(),
                     x: p.x,
                     y: p.y,
+                    y_axis,
                     y_err: p.y_err.filter(|e| e.is_finite() && *e > 0.0),
                     screen_x: sx,
                     screen_y: sy,
@@ -1359,5 +1421,97 @@ mod tests {
         assert!(bx0 < -2.0 && bx1 > 2.0);
         assert!(by0 < -3.0 && by1 > 3.0);
         assert!(bz0 < -3.0 && bz1 > 7.0);
+    }
+
+    #[test]
+    fn dual_y_bounds_and_nearest_point_snapping_are_isolated() {
+        let primary = Series::new(
+            "Temp",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([255, 0, 0]),
+            },
+        )
+        .with_points([(0.0, 20.0), (10.0, 30.0)]);
+
+        let secondary = Series::new(
+            "Pressure",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([0, 0, 255]),
+            },
+        )
+        .on_secondary_y_axis()
+        .with_points([(0.0, 1000.0), (10.0, 2000.0)]);
+
+        let chart = SingleChart::new("Dual")
+            .series(vec![primary, secondary])
+            .try_with_x_range(0.0, 10.0)
+            .expect("x")
+            .try_with_y_range(20.0, 30.0)
+            .expect("y1")
+            .try_with_y2_range(1000.0, 2000.0)
+            .expect("y2");
+
+        let (xr, y1r, y2r_opt) = resolve_2d_bounds_dual_with_view(&chart, View2DTransform::default());
+        assert_eq!(xr, (0.0, 10.0));
+        assert_eq!(y1r, (20.0, 30.0));
+        assert_eq!(y2r_opt, Some((1000.0, 2000.0)));
+
+        // Auto-scaling keeps Y1 in [~19.5..30.5] and Y2 in [~950..2050]
+        let auto_chart = SingleChart::new("AutoDual").series(vec![
+            Series::new("Temp", SeriesStyle::Scatter { radius: 3, filled: true, color: None })
+                .with_points([(0.0, 20.0), (10.0, 30.0)]),
+            Series::new("Pressure", SeriesStyle::Scatter { radius: 3, filled: true, color: None })
+                .on_secondary_y_axis()
+                .with_points([(0.0, 1000.0), (10.0, 2000.0)]),
+        ]);
+        let (ax, ay1, ay2) = bounds_for_chart_dual(&auto_chart);
+        let (_, (y1lo, y1hi)) = (ax.expect("x"), ay1.expect("y1"));
+        let (y2lo, y2hi) = ay2.expect("y2");
+        assert!(y1lo < 20.0 && y1hi > 30.0 && y1hi < 40.0);
+        assert!(y2lo < 1000.0 && y2hi > 2000.0);
+
+        // Proportional zoom scales both Y1 and Y2 simultaneously
+        let zoomed = View2DTransform {
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom_x: 2.0,
+            zoom_y: 2.0,
+        };
+        let (_, zy1, zy2) = resolve_2d_bounds_dual_with_view(&chart, zoomed);
+        assert!((zy1.0 - 22.5).abs() < 1e-4 && (zy1.1 - 27.5).abs() < 1e-4);
+        let zy2 = zy2.expect("zoomed y2");
+        assert!((zy2.0 - 1250.0).abs() < 1e-3 && (zy2.1 - 1750.0).abs() < 1e-3);
+
+        // Snap at bottom-left (0, 100) hits Temp (20.0) and Pressure (1000.0);
+        // top of plot (100, 0) has Temp=30 and Pressure=2000, both at pixel (100, 0).
+        // Make secondary point distinct at x=5, y2=1800 -> pixel y = 100 - 0.8*100 = 20.
+        let snap_chart = SingleChart::new("SnapDual")
+            .series(vec![
+                Series::new("P", SeriesStyle::Scatter { radius: 3, filled: true, color: None })
+                    .with_points([(5.0, 22.0)]), // fy = 0.2 -> sy = 80
+                Series::new("S", SeriesStyle::Scatter { radius: 3, filled: true, color: None })
+                    .on_secondary_y_axis()
+                    .with_points([(5.0, 1800.0)]), // fy = 0.8 -> sy = 20
+            ])
+            .try_with_x_range(0.0, 10.0)
+            .expect("x")
+            .try_with_y_range(20.0, 30.0)
+            .expect("y1")
+            .try_with_y2_range(1000.0, 2000.0)
+            .expect("y2");
+        let m_sec = find_nearest_point_2d(
+            &snap_chart,
+            View2DTransform::default(),
+            (0.0, 0.0, 100.0, 100.0),
+            51.0,
+            Some(21.0),
+            15.0,
+        )
+        .expect("snap secondary");
+        assert_eq!(m_sec.series_label, "S");
+        assert_eq!(m_sec.y_axis, YAxis::Secondary);
+        assert!((m_sec.y - 1800.0).abs() < 1e-4);
     }
 }

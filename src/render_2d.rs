@@ -7,42 +7,89 @@
 //! # Rendering Order
 //!
 //! 1. Optional tile background fill from [`ChartTheme`].
-//! 2. Axis mesh, tick labels, grid lines, and X-axis description (`y_axis_label` is drawn rotated
-//!    −90° on the `iced` canvas in `multi_chart::Tile2DView::draw`).
-//! 3. Per-series viewport-clipped vertical error bars (`y ± y_err`), drawn **before** markers and
-//!    polylines so data points remain visually crisp on top.
-//! 4. Clipped 2D polylines (`SeriesStyle::Line`) or scatter markers (`SeriesStyle::Scatter`).
-//! 5. Optional upper-right legend box when at least one series has a non-empty label.
+//! 2. Primary axis mesh, tick labels, grid lines, and X-axis description (`y_axis_label` is drawn
+//!    rotated −90° on the `iced` canvas in `multi_chart::Tile2DView::draw`, or natively in export mode).
+//! 3. Optional secondary (right) Y axis with independent linear/logarithmic scaling and custom
+//!    [`TickFormat`].
+//! 4. Per-series viewport-clipped vertical error bars (`y ± y_err`), drawn **before** markers and
+//!    polylines (and **after** bars) so data points and stems remain crisp on top.
+//! 5. Clipped 2D polylines (`SeriesStyle::Line`), scatter markers (`SeriesStyle::Scatter`), or bars
+//!    (`SeriesStyle::Bars`) on both primary and secondary Y axes.
+//! 6. Optional legend box (respecting [`LegendPosition`]) shared across primary and secondary series.
 
 use plotters::coord::Shift;
+use plotters::coord::cartesian::Cartesian2d;
+use plotters::coord::ranged1d::{BoldPoints, Ranged, ValueFormatter};
 use plotters::prelude::*;
 use plotters::style::text_anchor::{HPos, Pos, VPos};
 
 use crate::layout::{
-    View2DTransform, default_log_keys_f32, resolve_2d_bounds_with_view, split_and_clip_polyline,
+    View2DTransform, default_log_keys_f32, resolve_2d_bounds_dual_with_view, split_and_clip_polyline,
 };
-use crate::model::{LegendPosition, Series, SeriesStyle, SingleChart};
+use crate::model::{LegendPosition, Series, SeriesStyle, SingleChart, TickFormat, YAxis};
 use crate::theme::ChartTheme;
 
-/// Returns the `(left, top, bottom)` label/caption pixel margins reserved around a 2D plot area.
+/// Pixel margins `(left, right, top, bottom)` reserved around a 2D plotting area.
 ///
-/// This function is the single source of truth shared between `plotters` chart construction
-/// ([`draw_single_chart`]), the rotated Y-axis label placement, and all 2D mouse interactions
-/// (crosshair, nearest-point snapping, panning, zooming, and box zoom).
+/// Shared as the single source of truth between `plotters` chart construction
+/// ([`draw_single_chart_with_options`]), rotated `iced` Y/Y2 axis labels, all 2D mouse
+/// interactions, and HTML/SVG metadata export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlotMargins2D {
+    /// Left margin (primary Y-axis ticks + rotated Y-axis label).
+    pub left: u32,
+    /// Right margin (secondary Y-axis ticks + rotated Y2-axis label, `0` when unused).
+    pub right: u32,
+    /// Top margin (`24` px for non-empty chart titles, `0` otherwise).
+    pub top: u32,
+    /// Bottom margin (X-axis ticks + X-axis label).
+    pub bottom: u32,
+}
+
+/// Estimates additional horizontal pixel padding needed beyond default tick width for wide
+/// custom/unit/time [`TickFormat`] strings.
+#[must_use]
+fn extra_tick_margin_px(fmt: &TickFormat) -> u32 {
+    if fmt.is_auto() {
+        0
+    } else {
+        ((fmt.estimated_max_chars().saturating_sub(5) as u32) * 7).min(56)
+    }
+}
+
+/// Returns the [`PlotMargins2D`] reserved around a 2D plot area.
 ///
 /// # Defaults
 ///
-/// - `left`: `chart.y_label_area_size()` or `64` px when a Y-axis label is present (`35` px otherwise).
+/// - `left`: `chart.y_label_area_size()` or `64` px with Y label (`35` px otherwise), widened
+///   automatically for wide custom [`SingleChart::y_tick_format`] strings.
+/// - `right`: `0` px when `chart.has_secondary_y()` is `false`; otherwise
+///   `chart.y2_label_area_size()` or `64` px with Y2 label (`40` px otherwise), widened
+///   automatically for wide [`SingleChart::y2_tick_format`] strings.
 /// - `top`: `24` px when a non-empty title caption is present (`0` px otherwise).
 /// - `bottom`: `chart.x_label_area_size()` or `45` px when an X-axis label is present (`25` px otherwise).
 #[must_use]
-pub(crate) fn plot_margins_2d(chart: &SingleChart) -> (u32, u32, u32) {
-    let default_left = if chart.y_axis_label.is_some() { 64 } else { 35 };
+pub(crate) fn plot_margins_2d(chart: &SingleChart) -> PlotMargins2D {
+    let default_left =
+        (if chart.y_axis_label.is_some() { 64 } else { 35 }) + extra_tick_margin_px(chart.y_tick_format());
+    let default_right = if !chart.has_secondary_y() {
+        0
+    } else {
+        (if chart.y2_axis_label().is_some() { 64 } else { 40 })
+            + extra_tick_margin_px(chart.y2_tick_format())
+    };
     let default_bottom = if chart.x_axis_label.is_some() { 45 } else { 25 };
-    let left = chart.y_label_area_size().unwrap_or(default_left);
-    let top = if chart.title.is_empty() { 0 } else { 24 };
-    let bottom = chart.x_label_area_size().unwrap_or(default_bottom);
-    (left, top, bottom)
+
+    PlotMargins2D {
+        left: chart.y_label_area_size().unwrap_or(default_left),
+        right: if chart.has_secondary_y() {
+            chart.y2_label_area_size().unwrap_or(default_right)
+        } else {
+            0
+        },
+        top: if chart.title.is_empty() { 0 } else { 24 },
+        bottom: chart.x_label_area_size().unwrap_or(default_bottom),
+    }
 }
 
 /// Dispatches `ChartBuilder::build_cartesian_2d` across all four linear/logarithmic axis
@@ -115,6 +162,92 @@ pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     draw_single_chart_with_options(single_chart, view, area, theme, false);
 }
 
+/// Draws the right-hand secondary Y axis line, tick marks, uniformly left-aligned tick labels,
+/// and optional rotated axis description onto `area`.
+///
+/// Rendering the secondary axis directly avoids `plotters`' built-in right-axis alignment
+/// heuristic (`cartesian2d/draw_impl.rs`), which mixes `HPos::Left` and `HPos::Right` based on
+/// estimated character widths and shifts shorter tick labels rightward relative to neighbors.
+#[allow(clippy::too_many_arguments)]
+fn draw_right_secondary_y_axis<DB, X, Y2>(
+    area: &DrawingArea<DB, Shift>,
+    plot_area: &DrawingArea<DB, Shift>,
+    sec_chart: &ChartContext<'_, DB, Cartesian2d<X, Y2>>,
+    xmin: f32,
+    single_chart: &SingleChart,
+    fg: RGBColor,
+    include_native_y_desc: bool,
+) where
+    DB: DrawingBackend,
+    X: Ranged<ValueType = f32>,
+    Y2: Ranged<ValueType = f32> + ValueFormatter<f32>,
+{
+    let (area_x, area_y) = area.get_pixel_range();
+    let (plot_x, plot_y) = plot_area.get_pixel_range();
+    let (area_w, _) = area.dim_in_pixel();
+
+    let axis_x = plot_x.end - area_x.start;
+    let plot_y0 = plot_y.start - area_y.start;
+    let plot_y1 = plot_y.end - area_y.start;
+
+    if let Err(err) = area.draw(&PathElement::new(
+        [(axis_x, plot_y0), (axis_x, plot_y1)],
+        ShapeStyle::from(&fg).stroke_width(1),
+    )) {
+        tracing::warn!(?err, "failed to draw secondary Y axis spine");
+    }
+
+    let coord = sec_chart.as_coord_spec();
+    let yr = coord.y_spec();
+    let ticks = yr.key_points(BoldPoints(11));
+
+    let mut tick_text_style = ("sans-serif", 12).into_font().color(&fg);
+    tick_text_style.pos = Pos::new(HPos::Left, VPos::Center);
+    let tick_stroke = ShapeStyle::from(&fg).stroke_width(1);
+
+    let y_lo = plot_y0.min(plot_y1);
+    let y_hi = plot_y0.max(plot_y1);
+
+    for val in ticks {
+        let (_, py_global) = coord.translate(&(xmin, val));
+        let tick_y = py_global - area_y.start;
+        if tick_y < y_lo || tick_y > y_hi {
+            continue;
+        }
+
+        if let Err(err) = area.draw(&PathElement::new(
+            [(axis_x, tick_y), (axis_x + 5, tick_y)],
+            tick_stroke,
+        )) {
+            tracing::warn!(?err, "failed to draw secondary Y tick mark");
+        }
+
+        let label = if single_chart.y2_tick_format().is_auto() {
+            yr.format_ext(&val)
+        } else {
+            single_chart.y2_tick_format().format(val)
+        };
+        if let Err(err) = area.draw_text(&label, &tick_text_style, (axis_x + 9, tick_y)) {
+            tracing::warn!(?err, "failed to draw secondary Y tick label");
+        }
+    }
+
+    if include_native_y_desc
+        && let Some(y2_lab) = single_chart.y2_axis_label()
+        && !y2_lab.is_empty()
+    {
+        let desc_style = ("sans-serif", 15)
+            .into_font()
+            .color(&fg)
+            .transform(FontTransform::Rotate90)
+            .pos(Pos::new(HPos::Center, VPos::Top));
+        if let Err(err) = area.draw_text(y2_lab, &desc_style, (area_w as i32, (plot_y0 + plot_y1) / 2))
+        {
+            tracing::warn!(?err, "failed to draw rotated secondary Y axis description");
+        }
+    }
+}
+
 /// Renders a single 2D chart into `area`, optionally delegating `y_axis_label` to `plotters`'
 /// `mesh.y_desc(...)` when the target backend (such as `SVGBackend`) natively supports rotated text.
 pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
@@ -130,7 +263,8 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
         tracing::warn!(?err, "failed to fill 2D chart background");
     }
 
-    let ((xmin, xmax), (ymin, ymax)) = resolve_2d_bounds_with_view(single_chart, view);
+    let ((xmin, xmax), (ymin, ymax), y2_bounds_opt) =
+        resolve_2d_bounds_dual_with_view(single_chart, view);
     let fg = theme.foreground_rgb();
 
     let mut cb = ChartBuilder::on(area);
@@ -138,10 +272,16 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
         cb.caption(&single_chart.title, ("sans-serif", 18).into_font().color(&fg));
     }
 
-    let (y_margin, _, x_margin) = plot_margins_2d(single_chart);
+    let margins = plot_margins_2d(single_chart);
+    let x_fmt_fn = |v: &f32| single_chart.x_tick_format().format(*v);
+    let y_fmt_fn = |v: &f32| single_chart.y_tick_format().format(*v);
+
+    let mut plot_area_opt: Option<DrawingArea<DB, Shift>> = None;
 
     with_chart_ctx!(
-        cb.x_label_area_size(x_margin).y_label_area_size(y_margin),
+        cb.x_label_area_size(margins.bottom)
+            .y_label_area_size(margins.left)
+            .right_y_label_area_size(margins.right),
         xmin..xmax,
         ymin..ymax,
         single_chart.log_x(),
@@ -149,69 +289,142 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
         single_chart.log_x_key_points(),
         single_chart.log_y_key_points(),
         |chart| {
-            let mut mesh = chart.configure_mesh();
-            if let Some(x_lab) = &single_chart.x_axis_label {
-                mesh.x_desc(x_lab);
-            }
-            if include_native_y_desc
-                && let Some(y_lab) = &single_chart.y_axis_label
-            {
-                mesh.y_desc(y_lab);
+            // Configure and draw the primary X/Y1 mesh and all primary-Y series on any deref target
+            // (`ChartContext` or `DualCoordChartContext`). In dual-Y mode we call
+            // `chart.set_secondary_coord(...)` BEFORE `configure_mesh()`, which swaps the right-hand
+            // label area out of the primary context so primary Y1 ticks never draw on the right
+            // Y2 axis. The right Y2 axis and its ticks are then rendered uniformly via
+            // `draw_right_secondary_y_axis`.
+            macro_rules! draw_primary_mesh_and_series {
+                ($ctx:expr, $target:expr) => {{
+                    let mut mesh = $ctx.configure_mesh();
+                    if let Some(x_lab) = &single_chart.x_axis_label {
+                        mesh.x_desc(x_lab);
+                    }
+                    if include_native_y_desc
+                        && let Some(y_lab) = &single_chart.y_axis_label
+                    {
+                        mesh.y_desc(y_lab);
+                    }
+                    if !single_chart.x_tick_format().is_auto() {
+                        mesh.x_label_formatter(&x_fmt_fn);
+                    }
+                    if !single_chart.y_tick_format().is_auto() {
+                        mesh.y_label_formatter(&y_fmt_fn);
+                    }
+
+                    if let Err(err) = mesh
+                        .axis_style(fg)
+                        .label_style(("sans-serif", 12).into_font().color(&fg))
+                        .axis_desc_style(("sans-serif", 15).into_font().color(&fg))
+                        .bold_line_style(theme.grid_rgba())
+                        .light_line_style(theme.grid_rgba())
+                        .draw()
+                    {
+                        tracing::warn!(?err, "failed to draw 2D chart mesh");
+                        return;
+                    }
+
+                    for (k, series) in single_chart.series.iter().enumerate() {
+                        if series.y_axis() == YAxis::Primary {
+                            let default_color = resolve_series_color(series.style, k);
+                            draw_series_impl(
+                                $target,
+                                series,
+                                default_color,
+                                (xmin, xmax, ymin, ymax),
+                                single_chart.log_x(),
+                                single_chart.log_y(),
+                            );
+                        }
+                    }
+                }};
             }
 
-            if let Err(err) = mesh
-                .axis_style(fg)
-                .label_style(("sans-serif", 12).into_font().color(&fg))
-                .axis_desc_style(("sans-serif", 15).into_font().color(&fg))
-                .bold_line_style(theme.grid_rgba())
-                .light_line_style(theme.grid_rgba())
-                .draw()
-            {
-                tracing::warn!(?err, "failed to draw 2D chart mesh");
-                return;
+            if y2_bounds_opt.is_some() {
+                let mut dual = chart.set_secondary_coord(0.0_f32..1.0_f32, 0.0_f32..1.0_f32);
+                draw_primary_mesh_and_series!(dual, &mut *dual);
+                plot_area_opt = Some(dual.plotting_area().strip_coord_spec());
+            } else {
+                draw_primary_mesh_and_series!(chart, &mut chart);
+                plot_area_opt = Some(chart.plotting_area().strip_coord_spec());
             }
+        }
+    );
 
-            let mut legend_entries: Vec<LegendEntry<'_>> = Vec::new();
-            for (k, series) in single_chart.series.iter().enumerate() {
-                let default_color = resolve_series_color(series.style, k);
-                draw_series_impl(
-                    &mut chart,
-                    series,
-                    default_color,
-                    (xmin, xmax, ymin, ymax),
-                    single_chart.log_x(),
-                    single_chart.log_y(),
+    let Some(plot_area) = plot_area_opt else {
+        return;
+    };
+
+    // Draw secondary Y-axis ticks (uniformly left-aligned) and all secondary Y-axis series inside
+    // the identical plotting area so linear and log Y2 axes work uniformly across all backends.
+    if let Some((y2min, y2max)) = y2_bounds_opt {
+        let mut sec_cb = ChartBuilder::on(&plot_area);
+        with_chart_ctx!(
+            sec_cb,
+            xmin..xmax,
+            y2min..y2max,
+            single_chart.log_x(),
+            single_chart.log_y2(),
+            single_chart.log_x_key_points(),
+            single_chart.log_y2_key_points(),
+            |sec_chart| {
+                draw_right_secondary_y_axis(
+                    area,
+                    &plot_area,
+                    &sec_chart,
+                    xmin,
+                    single_chart,
+                    fg,
+                    include_native_y_desc,
                 );
-                if !series.label.is_empty() {
-                    let swatch = match series.style {
-                        SeriesStyle::Line { width, .. } => LegendSwatch::Line {
-                            color: default_color,
-                            width,
-                        },
-                        SeriesStyle::Scatter { radius, filled, .. } => LegendSwatch::Scatter {
-                            color: default_color,
-                            radius,
-                            filled,
-                        },
-                        SeriesStyle::Bars { .. } => LegendSwatch::Rect {
-                            color: default_color,
-                        },
-                    };
-                    legend_entries.push(LegendEntry {
-                        label: &series.label,
-                        swatch,
-                    });
+                for (k, series) in single_chart.series.iter().enumerate() {
+                    if series.y_axis() == YAxis::Secondary {
+                        let default_color = resolve_series_color(series.style, k);
+                        draw_series_impl(
+                            &mut sec_chart,
+                            series,
+                            default_color,
+                            (xmin, xmax, y2min, y2max),
+                            single_chart.log_x(),
+                            single_chart.log_y2(),
+                        );
+                    }
                 }
             }
+        );
+    }
 
-            let plot_area = chart.plotting_area().strip_coord_spec();
-            draw_legend_box(
-                &plot_area,
-                &legend_entries,
-                single_chart.legend_position(),
-                theme,
-            );
+    let mut legend_entries: Vec<LegendEntry<'_>> = Vec::new();
+    for (k, series) in single_chart.series.iter().enumerate() {
+        if !series.label.is_empty() {
+            let default_color = resolve_series_color(series.style, k);
+            let swatch = match series.style {
+                SeriesStyle::Line { width, .. } => LegendSwatch::Line {
+                    color: default_color,
+                    width,
+                },
+                SeriesStyle::Scatter { radius, filled, .. } => LegendSwatch::Scatter {
+                    color: default_color,
+                    radius,
+                    filled,
+                },
+                SeriesStyle::Bars { .. } => LegendSwatch::Rect {
+                    color: default_color,
+                },
+            };
+            legend_entries.push(LegendEntry {
+                label: &series.label,
+                swatch,
+            });
         }
+    }
+
+    draw_legend_box(
+        &plot_area,
+        &legend_entries,
+        single_chart.legend_position(),
+        theme,
     );
 }
 
@@ -883,15 +1096,49 @@ mod tests {
     #[test]
     fn plot_margins_2d_respects_defaults_and_custom_overrides() {
         let plain = SingleChart::new("");
-        assert_eq!(plot_margins_2d(&plain), (35, 0, 25));
+        assert_eq!(
+            plot_margins_2d(&plain),
+            PlotMargins2D {
+                left: 35,
+                right: 0,
+                top: 0,
+                bottom: 25,
+            }
+        );
 
         let labeled = SingleChart::new("Title").x_label("X").y_label("Y");
-        assert_eq!(plot_margins_2d(&labeled), (64, 24, 45));
+        assert_eq!(
+            plot_margins_2d(&labeled),
+            PlotMargins2D {
+                left: 64,
+                right: 0,
+                top: 24,
+                bottom: 45,
+            }
+        );
 
         let custom = labeled.with_y_label_area_size(80).with_x_label_area_size(52);
         assert_eq!(custom.y_label_area_size(), Some(80));
         assert_eq!(custom.x_label_area_size(), Some(52));
-        assert_eq!(plot_margins_2d(&custom), (80, 24, 52));
+        assert_eq!(
+            plot_margins_2d(&custom),
+            PlotMargins2D {
+                left: 80,
+                right: 0,
+                top: 24,
+                bottom: 52,
+            }
+        );
+
+        // Wide tick format automatically widens left margin when unset, and secondary Y reserves right margin
+        let dual_wide = SingleChart::new("Dual")
+            .y_label("Temp")
+            .y2_label("Pressure")
+            .with_y_tick_format(TickFormat::unit_fixed(2, " °C"))
+            .with_y2_tick_format(TickFormat::si(1, "Pa"));
+        let m = plot_margins_2d(&dual_wide);
+        assert!(m.left > 64, "expected auto-widened left margin, got {}", m.left);
+        assert!(m.right > 64, "expected auto-widened right margin, got {}", m.right);
     }
 
     #[test]
@@ -1021,5 +1268,114 @@ mod tests {
         let _ = std::fs::remove_file(&svg_path);
         assert!(svg.contains('…'), "expected truncated ellipsis in narrow SVG");
         assert!(svg.contains("more)"), "expected overflow row summary in short SVG");
+    }
+
+    #[test]
+    fn draw_single_chart_renders_dual_y_and_custom_tick_formats_into_svg() {
+        let s1 = Series::new(
+            "Temperature",
+            SeriesStyle::Line {
+                width: 2,
+                color: Some([220, 60, 40]),
+            },
+        )
+        .with_points([
+            PointData::new(0.0, 20.0).with_y_err(1.5),
+            PointData::new(60.0, 25.0).with_y_err(1.0),
+            PointData::new(120.0, 30.0).with_y_err(2.0),
+        ]);
+
+        let s2 = Series::new(
+            "Pressure",
+            SeriesStyle::Bars {
+                bar_width: Some(25.0),
+                color: Some([30, 136, 229]),
+            },
+        )
+        .on_secondary_y_axis()
+        .with_points([(0.0, 1000.0), (60.0, 2500.0), (120.0, 5000.0)]);
+
+        let chart = SingleChart::new("Dual Y & Formatters")
+            .series(vec![s1, s2])
+            .x_label("Elapsed")
+            .y_label("Temp")
+            .y2_label("Pressure")
+            .with_x_tick_format(TickFormat::minutes_seconds())
+            .with_y_tick_format(TickFormat::unit_fixed(1, " °C"))
+            .with_y2_tick_format(TickFormat::si(1, "Pa"));
+
+        let mut svg = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg, (640, 440)).into_drawing_area();
+            draw_single_chart_with_options(
+                &chart,
+                View2DTransform::default(),
+                &root,
+                &ChartTheme::light(),
+                true,
+            );
+            root.present().expect("present dual-y svg");
+        }
+
+        assert!(svg.contains("°C"), "expected formatted left Y tick unit in SVG");
+        assert!(svg.contains("kPa") || svg.contains("Pa"), "expected formatted right Y2 SI tick in SVG");
+        assert!(svg.contains("01:00") || svg.contains("02:00"), "expected MM:SS X tick in SVG");
+        assert!(svg.contains("Temperature") && svg.contains("Pressure"));
+
+        // Verify left Y1 ticks (°C) never bleed onto the right Y2 axis, Y2 ticks (Pa/kPa)
+        // never appear on the left Y1 axis, and all right Y2 tick labels share the exact same
+        // flush-left X coordinate regardless of varying string lengths (e.g. "0 Pa" vs "5.0 kPa").
+        let mut left_has_celsius = false;
+        let mut right_has_pa = false;
+        let mut right_tick_xs: Vec<f32> = Vec::new();
+        let mut rest = svg.as_str();
+        while let Some(start) = rest.find("<text ") {
+            let after_start = &rest[start + 6..];
+            let Some(tag_end) = after_start.find('>') else {
+                break;
+            };
+            let attrs = &after_start[..tag_end];
+            let after_gt = &after_start[tag_end + 1..];
+            let Some(close_idx) = after_gt.find("</text>") else {
+                break;
+            };
+            let content = &after_gt[..close_idx];
+            if let Some(x_pos) = attrs
+                .split("x=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .and_then(|s| s.parse::<f32>().ok())
+            {
+                if x_pos < 150.0 {
+                    assert!(
+                        !content.contains("Pa"),
+                        "secondary unit leaked onto left Y1 axis tick ({x_pos}): {content}"
+                    );
+                    if content.contains("°C") {
+                        left_has_celsius = true;
+                    }
+                } else if x_pos > 450.0 && !attrs.contains("transform") {
+                    assert!(
+                        !content.contains("°C"),
+                        "primary Y1 unit leaked onto right Y2 axis tick ({x_pos}): {content}"
+                    );
+                    if content.contains("Pa") {
+                        right_has_pa = true;
+                        right_tick_xs.push(x_pos);
+                    }
+                }
+            }
+            rest = &after_gt[close_idx + 7..];
+        }
+        assert!(left_has_celsius, "expected °C ticks on left Y1 axis");
+        assert!(right_has_pa, "expected Pa/kPa ticks on right Y2 axis");
+        assert!(right_tick_xs.len() >= 2, "expected multiple right Y2 ticks");
+        let first_x = right_tick_xs[0];
+        for &rx in &right_tick_xs {
+            assert!(
+                (rx - first_x).abs() < 0.01,
+                "expected uniform flush-left X alignment across right Y2 ticks, got {right_tick_xs:?}"
+            );
+        }
     }
 }

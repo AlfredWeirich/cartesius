@@ -25,9 +25,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use plotters::prelude::{IntoDrawingArea, SVGBackend};
 
 use crate::layout::{
-    View2DTransform, bounds_for_chart_3d, infer_bar_width, resolve_2d_bounds_with_view,
+    View2DTransform, bounds_for_chart_3d, infer_bar_width, resolve_2d_bounds_dual_with_view,
 };
-use crate::model::{Chart3D, GridItem, LegendPosition, RawImage, SeriesStyle, SingleChart};
+use crate::model::{
+    Chart3D, GridItem, LegendPosition, RawImage, SeriesStyle, SingleChart, TickFormat, TimeFormat,
+    YAxis,
+};
 use crate::render_2d::{draw_single_chart_with_options, plot_margins_2d, series_rgb};
 use crate::render_3d::Camera3DView;
 use crate::theme::ChartTheme;
@@ -402,38 +405,107 @@ fn legend_pos_code(pos: LegendPosition) -> &'static str {
     }
 }
 
+/// Serializes [`TickFormat`] to a compact JSON descriptor consumed by `JS_RUNTIME`.
+///
+/// [`TickFormat::Custom`] closures serialize as `"auto"` because arbitrary Rust closures cannot
+/// run in browser JavaScript (initial static SVG output still renders the Rust closure result).
+fn append_tick_format_json(out: &mut String, fmt: &TickFormat) {
+    match fmt {
+        TickFormat::Auto | TickFormat::Custom(_) => out.push_str(r#"{"k":"auto"}"#),
+        TickFormat::Fixed(d) => {
+            let _ = write!(out, r#"{{"k":"fix","d":{}}}"#, (*d).min(12));
+        }
+        TickFormat::Scientific(d) => {
+            let _ = write!(out, r#"{{"k":"sci","d":{}}}"#, (*d).min(12));
+        }
+        TickFormat::Unit { decimals, suffix } => {
+            let d_json = match decimals {
+                Some(d) => (*d).min(12).to_string(),
+                None => "null".to_owned(),
+            };
+            let _ = write!(
+                out,
+                r#"{{"k":"unit","d":{d_json},"s":"{}"}}"#,
+                escape_json_str(suffix)
+            );
+        }
+        TickFormat::Si { decimals, unit } => {
+            let _ = write!(
+                out,
+                r#"{{"k":"si","d":{},"u":"{}"}}"#,
+                (*decimals).min(12),
+                escape_json_str(unit)
+            );
+        }
+        TickFormat::Percent { decimals } => {
+            let _ = write!(out, r#"{{"k":"pct","d":{}}}"#, (*decimals).min(12));
+        }
+        TickFormat::Time(TimeFormat::MinutesSeconds) => out.push_str(r#"{"k":"tms"}"#),
+        TickFormat::Time(TimeFormat::HoursMinutesSeconds) => out.push_str(r#"{"k":"thms"}"#),
+        TickFormat::Time(TimeFormat::UnixOffset {
+            base_unix_secs,
+            show_date,
+        }) => {
+            let _ = write!(
+                out,
+                r#"{{"k":"tunix","b":{base_unix_secs},"dt":{show_date}}}"#
+            );
+        }
+    }
+}
+
 /// Appends full JSON scene & metadata for a 2D chart tile so the browser runtime can support
 /// interactive drag-panning, cursor-centered wheel zooming, `Cmd`/`Ctrl` box-zooming, double-click
-/// reset, `linked_x_group` synchronization, and nearest-point `y ± σ` tooltips.
+/// reset, `linked_x_group` synchronization, dual Y axes, formatted ticks, and nearest-point
+/// `y ± σ` tooltips.
 fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTransform) {
-    let (left, top, bottom) = plot_margins_2d(chart);
-    let right_pad = 10_u32;
-    let plot_x0 = left as f32;
-    let plot_y0 = top as f32;
-    let plot_w = (EXPORT_TILE_W.saturating_sub(left + right_pad)).max(1) as f32;
-    let plot_h = (EXPORT_TILE_H.saturating_sub(top + bottom)).max(1) as f32;
-    let (x_range, y_range) = resolve_2d_bounds_with_view(chart, view);
+    let margins = plot_margins_2d(chart);
+    let right_pad = if chart.has_secondary_y() {
+        margins.right
+    } else {
+        10_u32
+    };
+    let plot_x0 = margins.left as f32;
+    let plot_y0 = margins.top as f32;
+    let plot_w = (EXPORT_TILE_W.saturating_sub(margins.left + right_pad)).max(1) as f32;
+    let plot_h = (EXPORT_TILE_H.saturating_sub(margins.top + margins.bottom)).max(1) as f32;
+    let (x_range, y_range, y2_range_opt) = resolve_2d_bounds_dual_with_view(chart, view);
 
+    let y2_json = match y2_range_opt {
+        Some((lo, hi)) => format!("[{},{}]", json_f32(lo), json_f32(hi)),
+        None => "null".to_owned(),
+    };
     let group_json = match chart.linked_x_group() {
         Some(g) => format!("\"{}\"", escape_json_str(g)),
         None => "null".to_owned(),
     };
     let legend_pos = legend_pos_code(chart.legend_position());
+    let has_custom_fmt = matches!(chart.x_tick_format(), TickFormat::Custom(_))
+        || matches!(chart.y_tick_format(), TickFormat::Custom(_))
+        || matches!(chart.y2_tick_format(), TickFormat::Custom(_));
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"logX":{},"logY":{},"crosshair":{},"legendPos":"{legend_pos}","group":{group_json},"seriesDefs":["#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","y2l":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"y2r":{y2_json},"logX":{},"logY":{},"logY2":{},"crosshair":{},"legendPos":"{legend_pos}","hasCustomFmt":{has_custom_fmt},"group":{group_json},"xf":"#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_axis_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_axis_label.as_deref().unwrap_or("")),
+        escape_json_str(chart.y2_axis_label().unwrap_or("")),
         json_f32(x_range.0),
         json_f32(x_range.1),
         json_f32(y_range.0),
         json_f32(y_range.1),
         chart.log_x(),
         chart.log_y(),
+        chart.log_y2(),
         chart.crosshair(),
     );
+    append_tick_format_json(out, chart.x_tick_format());
+    out.push_str(r#","yf":"#);
+    append_tick_format_json(out, chart.y_tick_format());
+    out.push_str(r#","y2f":"#);
+    append_tick_format_json(out, chart.y2_tick_format());
+    out.push_str(r#","seriesDefs":["#);
 
     for (k, s) in chart.series.iter().enumerate() {
         if k > 0 {
@@ -445,9 +517,13 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
             SeriesStyle::Scatter { radius, filled, .. } => ("scatter", radius, filled, 0.0_f32),
             SeriesStyle::Bars { .. } => ("bars", 1, true, infer_bar_width(s)),
         };
+        let ya = match s.y_axis() {
+            YAxis::Primary => 0,
+            YAxis::Secondary => 1,
+        };
         let _ = write!(
             out,
-            r##"{{"label":"{}","kind":"{kind}","size":{size_or_width},"filled":{filled},"barWidth":{},"color":"#{dr:02x}{dg:02x}{db:02x}","pts":["##,
+            r##"{{"label":"{}","kind":"{kind}","size":{size_or_width},"filled":{filled},"barWidth":{},"ya":{ya},"color":"#{dr:02x}{dg:02x}{db:02x}","pts":["##,
             escape_json_str(&s.label),
             json_f32(bar_w),
         );
@@ -494,7 +570,7 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","zl":"{}","legendPos":"{legend_pos}","bounds":[[{},{}],[{},{}],[{},{}]],"pitch":{:.6},"yaw":{:.6},"scale":{:.6},"zoom":{:.6},"pan":[{:.6},{:.6},{:.6}],"series":["#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","zl":"{}","legendPos":"{legend_pos}","bounds":[[{},{}],[{},{}],[{},{}]],"pitch":{:.6},"yaw":{:.6},"scale":{:.6},"zoom":{:.6},"pan":[{:.6},{:.6},{:.6}],"xf":"#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_label.as_deref().unwrap_or("")),
@@ -513,6 +589,12 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
         cam.pan.1,
         cam.pan.2,
     );
+    append_tick_format_json(out, chart.x_tick_format());
+    out.push_str(r#","yf":"#);
+    append_tick_format_json(out, chart.y_tick_format());
+    out.push_str(r#","zf":"#);
+    append_tick_format_json(out, chart.z_tick_format());
+    out.push_str(r#","series":["#);
 
     for (k, s) in chart.series.iter().enumerate() {
         if k > 0 {
@@ -776,12 +858,101 @@ const JS_RUNTIME: &str = r#"
     const ellW = Math.min(maxW, measureLegendText("…"));
     return { text: "…", width: ellW };
   };
+  const cleanNegZero = (s) => {
+    if (s.startsWith("-")) {
+      const m = s.slice(1).split(/[eE]/)[0];
+      if (m.length > 0 && /^[0.]+$/.test(m)) return s.slice(1);
+    }
+    return s;
+  };
   const fmt = (v) => {
     if (!Number.isFinite(v)) return String(v);
     const a = Math.abs(v);
-    if (a >= 10000 || (a > 0 && a < 0.001)) return v.toExponential(2);
+    if (a >= 10000 || (a > 0 && a < 0.001)) return cleanNegZero(v.toExponential(2).replace("e+", "e"));
     const s = v.toFixed(3).replace(/\.?0+$/, "");
     return s === "-0" ? "0" : s;
+  };
+  const pad2 = (n) => String(Math.trunc(n)).padStart(2, "0");
+  const civilFromDays = (days) => {
+    const z = days + 719468;
+    const era = Math.trunc((z >= 0 ? z : z - 146096) / 146097);
+    const doe = z - era * 146097;
+    const yoe = Math.trunc((doe - Math.trunc(doe / 1460) + Math.trunc(doe / 36524) - Math.trunc(doe / 146096)) / 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + Math.trunc(yoe / 4) - Math.trunc(yoe / 100));
+    const mp = Math.trunc((5 * doy + 2) / 153);
+    const d = doy - Math.trunc((153 * mp + 2) / 5) + 1;
+    const m = mp < 10 ? mp + 3 : mp - 9;
+    return [y + (m <= 2 ? 1 : 0), m, d];
+  };
+  const fmtTick = (v, spec) => {
+    if (!Number.isFinite(v)) return String(v);
+    if (!spec || spec.k === "auto") return fmt(v);
+    switch (spec.k) {
+      case "fix":
+        return cleanNegZero(v.toFixed(Math.min(12, spec.d || 0)));
+      case "sci":
+        return cleanNegZero(v.toExponential(Math.min(12, spec.d || 0)).replace("e+", "e"));
+      case "unit": {
+        const num = spec.d !== null && spec.d !== undefined
+          ? cleanNegZero(v.toFixed(Math.min(12, spec.d)))
+          : fmt(v);
+        return `${num}${spec.s || ""}`;
+      }
+      case "si": {
+        const prefixes = ["y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y"];
+        const d = Math.min(12, spec.d || 0);
+        const u = spec.u || "";
+        const abs = Math.abs(v);
+        if (abs === 0) {
+          const z = cleanNegZero((0).toFixed(d));
+          return u ? `${z} ${u}` : z;
+        }
+        const exp3 = Math.floor(Math.floor(Math.log10(abs)) / 3);
+        if (exp3 >= -8 && exp3 <= 8) {
+          const scaled = v / Math.pow(10, exp3 * 3);
+          const num = cleanNegZero(scaled.toFixed(d));
+          const p = prefixes[exp3 + 8];
+          return (p === "" && u === "") ? num : `${num} ${p}${u}`;
+        }
+        const sci = cleanNegZero(v.toExponential(d).replace("e+", "e"));
+        return u ? `${sci} ${u}` : sci;
+      }
+      case "pct":
+        return `${cleanNegZero((v * 100).toFixed(Math.min(12, spec.d || 0)))}%`;
+      case "tms": {
+        const total = Math.round(v);
+        const sign = total < 0 ? "-" : "";
+        const a = Math.abs(total);
+        return `${sign}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+      }
+      case "thms": {
+        const total = Math.round(v);
+        const sign = total < 0 ? "-" : "";
+        const a = Math.abs(total);
+        const h = Math.floor(a / 3600), m = Math.floor((a % 3600) / 60), s = a % 60;
+        return `${sign}${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+      }
+      case "tunix": {
+        const total = (spec.b || 0) + Math.round(v);
+        const days = Math.floor(total / 86400);
+        const sod = total - days * 86400;
+        const h = Math.floor(sod / 3600), m = Math.floor((sod % 3600) / 60), s = sod % 60;
+        const hms = `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+        if (!spec.dt) return hms;
+        const [yr, mo, dy] = civilFromDays(days);
+        const yrStr = String(yr).padStart(4, "0");
+        return `${yrStr}-${pad2(mo)}-${pad2(dy)} ${hms}`;
+      }
+      default:
+        return fmt(v);
+    }
+  };
+  const fmtDelta = (v, spec) => {
+    if (spec && (spec.k === "tms" || spec.k === "thms" || spec.k === "tunix")) {
+      return `${fmt(v)} s`;
+    }
+    return fmtTick(v, spec);
   };
 
   // --- 1. Decode RawImage tiles onto <canvas> ---
@@ -915,11 +1086,12 @@ const JS_RUNTIME: &str = r#"
     const st = { panX: 0, panY: 0, zoomX: 1, zoomY: 1, drag: null, lastClient: null, boxStart: null, boxCur: null };
     const visXr = () => transformAxis2D(m.xr, st.panX, st.zoomX, m.logX);
     const visYr = () => transformAxis2D(m.yr, st.panY, st.zoomY, m.logY);
+    const visY2r = () => m.y2r ? transformAxis2D(m.y2r, st.panY, st.zoomY, m.logY2) : null;
 
     const renderChart = () => {
       const [x0, y0, pw, ph] = m.rect;
       const x1 = x0 + pw, y1 = y0 + ph;
-      const xr = visXr(), yr = visYr();
+      const xr = visXr(), yr = visYr(), y2r = visY2r();
       const xTicks = computeTicks(xr, m.logX, 7);
       const yTicks = computeTicks(yr, m.logY, 6);
 
@@ -938,7 +1110,7 @@ const JS_RUNTIME: &str = r#"
         const sx = x0 + fx * pw;
         gridD += `M${sx.toFixed(2)},${y0}V${y1}`;
         parts.push(`<line x1="${sx.toFixed(2)}" y1="${y1}" x2="${sx.toFixed(2)}" y2="${y1 + 4}" stroke="${THEME.fg}" stroke-width="1"/>`);
-        parts.push(`<text x="${sx.toFixed(2)}" y="${y1 + 16}" text-anchor="middle" fill="${THEME.fg}" font-size="11">${escXml(fmt(tx))}</text>`);
+        parts.push(`<text x="${sx.toFixed(2)}" y="${y1 + 16}" text-anchor="middle" fill="${THEME.fg}" font-size="11">${escXml(fmtTick(tx, m.xf))}</text>`);
       }
       for (const ty of yTicks) {
         const fy = dataToFrac(ty, yr, m.logY);
@@ -946,7 +1118,17 @@ const JS_RUNTIME: &str = r#"
         const sy = y0 + (1 - fy) * ph;
         gridD += `M${x0},${sy.toFixed(2)}H${x1}`;
         parts.push(`<line x1="${x0 - 4}" y1="${sy.toFixed(2)}" x2="${x0}" y2="${sy.toFixed(2)}" stroke="${THEME.fg}" stroke-width="1"/>`);
-        parts.push(`<text x="${x0 - 7}" y="${(sy + 3.5).toFixed(2)}" text-anchor="end" fill="${THEME.fg}" font-size="11">${escXml(fmt(ty))}</text>`);
+        parts.push(`<text x="${x0 - 7}" y="${(sy + 3.5).toFixed(2)}" text-anchor="end" fill="${THEME.fg}" font-size="11">${escXml(fmtTick(ty, m.yf))}</text>`);
+      }
+      if (y2r) {
+        const y2Ticks = computeTicks(y2r, m.logY2, 6);
+        for (const ty2 of y2Ticks) {
+          const fy = dataToFrac(ty2, y2r, m.logY2);
+          if (fy === null || fy < -1e-4 || fy > 1 + 1e-4) continue;
+          const sy = y0 + (1 - fy) * ph;
+          parts.push(`<line x1="${x1}" y1="${sy.toFixed(2)}" x2="${x1 + 4}" y2="${sy.toFixed(2)}" stroke="${THEME.fg}" stroke-width="1"/>`);
+          parts.push(`<text x="${x1 + 7}" y="${(sy + 3.5).toFixed(2)}" text-anchor="start" fill="${THEME.fg}" font-size="11">${escXml(fmtTick(ty2, m.y2f))}</text>`);
+        }
       }
       if (gridD) parts.push(`<path d="${gridD}" stroke="${THEME.grid}" stroke-width="1" fill="none"/>`);
       parts.push(`<rect x="${x0}" y="${y0}" width="${pw}" height="${ph}" fill="none" stroke="${THEME.fg}" stroke-width="1"/>`);
@@ -958,21 +1140,25 @@ const JS_RUNTIME: &str = r#"
         const cy = (y0 + ph * 0.5).toFixed(1);
         parts.push(`<text x="13" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(-90, 13, ${cy})">${escXml(m.yl)}</text>`);
       }
+      if (m.y2l) {
+        const cy = (y0 + ph * 0.5).toFixed(1);
+        parts.push(`<text x="627" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(90, 627, ${cy})">${escXml(m.y2l)}</text>`);
+      }
 
-      // Clipped data layer: bars, error bars, lines, scatter points
+      // Clipped data layer: bars, error bars, lines, scatter points (primary & secondary Y axes)
       parts.push(`<g clip-path="url(#clip2d-${idx})">`);
-      const drawErrBars = (s) => {
+      const drawErrBars = (s, sYr, sLogY) => {
         for (const p of s.pts) {
           if (!p || p[2] === null) continue;
-          if ((m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) continue;
+          if ((m.logX && p[0] <= 0) || (sLogY && p[1] <= 0)) continue;
           const fx = dataToFrac(p[0], xr, m.logX);
           if (fx === null || fx < -0.05 || fx > 1.05) continue;
           const sx = x0 + fx * pw;
           const rawLo = p[1] - p[2], rawHi = p[1] + p[2];
-          if (m.logY && rawHi <= 0) continue;
-          const lowClamped = m.logY && rawLo <= 0;
-          const fyLo = lowClamped ? 0 : dataToFrac(rawLo, yr, m.logY);
-          const fyHi = dataToFrac(rawHi, yr, m.logY);
+          if (sLogY && rawHi <= 0) continue;
+          const lowClamped = sLogY && rawLo <= 0;
+          const fyLo = lowClamped ? 0 : dataToFrac(rawLo, sYr, sLogY);
+          const fyHi = dataToFrac(rawHi, sYr, sLogY);
           if (fyLo === null || fyHi === null) continue;
           const syLo = y0 + (1 - fyLo) * ph;
           const syHi = y0 + (1 - fyHi) * ph;
@@ -985,37 +1171,39 @@ const JS_RUNTIME: &str = r#"
       };
 
       for (const s of m.seriesDefs) {
+        const sYr = (s.ya === 1 && y2r) ? y2r : yr;
+        const sLogY = (s.ya === 1 && y2r) ? m.logY2 : m.logY;
         if (s.kind === "bars") {
           const halfW = s.barWidth * 0.5;
-          const baseY = m.logY ? yr[0] : clamp(0, yr[0], yr[1]);
+          const baseY = sLogY ? sYr[0] : clamp(0, sYr[0], sYr[1]);
           for (const p of s.pts) {
-            if (!p || (m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) continue;
+            if (!p || (m.logX && p[0] <= 0) || (sLogY && p[1] <= 0)) continue;
             const bx0 = Math.max(p[0] - halfW, xr[0]);
             const bx1 = Math.min(p[0] + halfW, xr[1]);
             if ((m.logX && bx0 <= 0) || bx0 >= bx1) continue;
             const rawLo = Math.min(p[1], baseY), rawHi = Math.max(p[1], baseY);
-            if (rawHi < yr[0] || rawLo > yr[1]) continue;
-            const by0 = clamp(rawLo, yr[0], yr[1]), by1 = clamp(rawHi, yr[0], yr[1]);
+            if (rawHi < sYr[0] || rawLo > sYr[1]) continue;
+            const by0 = clamp(rawLo, sYr[0], sYr[1]), by1 = clamp(rawHi, sYr[0], sYr[1]);
             if (by0 >= by1) continue;
             const fx0 = dataToFrac(bx0, xr, m.logX), fx1 = dataToFrac(bx1, xr, m.logX);
-            const fy0 = dataToFrac(by0, yr, m.logY), fy1 = dataToFrac(by1, yr, m.logY);
+            const fy0 = dataToFrac(by0, sYr, sLogY), fy1 = dataToFrac(by1, sYr, sLogY);
             if (fx0 === null || fx1 === null || fy0 === null || fy1 === null) continue;
             const sx0 = x0 + fx0 * pw, sx1 = x0 + fx1 * pw;
             const sy0 = y0 + (1 - fy1) * ph, sy1 = y0 + (1 - fy0) * ph;
             const col = p[3] || s.color;
             parts.push(`<rect x="${sx0.toFixed(2)}" y="${sy0.toFixed(2)}" width="${Math.max(1, sx1 - sx0).toFixed(2)}" height="${Math.max(1, sy1 - sy0).toFixed(2)}" fill="${col}"/>`);
           }
-          drawErrBars(s);
+          drawErrBars(s, sYr, sLogY);
           continue;
         }
 
-        drawErrBars(s);
+        drawErrBars(s, sYr, sLogY);
         if (s.kind === "line") {
           let d = "", penDown = false;
           for (const p of s.pts) {
-            if (!p || (m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) { penDown = false; continue; }
+            if (!p || (m.logX && p[0] <= 0) || (sLogY && p[1] <= 0)) { penDown = false; continue; }
             const fx = dataToFrac(p[0], xr, m.logX);
-            const fy = dataToFrac(p[1], yr, m.logY);
+            const fy = dataToFrac(p[1], sYr, sLogY);
             if (fx === null || fy === null || !Number.isFinite(fx) || !Number.isFinite(fy)) { penDown = false; continue; }
             const sx = x0 + fx * pw, sy = y0 + (1 - fy) * ph;
             d += `${penDown ? "L" : "M"}${sx.toFixed(2)},${sy.toFixed(2)}`;
@@ -1024,9 +1212,9 @@ const JS_RUNTIME: &str = r#"
           if (d) parts.push(`<path d="${d}" stroke="${s.color}" stroke-width="${s.size}" fill="none"/>`);
         } else {
           for (const p of s.pts) {
-            if (!p || (m.logX && p[0] <= 0) || (m.logY && p[1] <= 0)) continue;
+            if (!p || (m.logX && p[0] <= 0) || (sLogY && p[1] <= 0)) continue;
             const fx = dataToFrac(p[0], xr, m.logX);
-            const fy = dataToFrac(p[1], yr, m.logY);
+            const fy = dataToFrac(p[1], sYr, sLogY);
             if (fx === null || fy === null || fx < -0.05 || fx > 1.05 || fy < -0.05 || fy > 1.05) continue;
             const sx = x0 + fx * pw, sy = y0 + (1 - fy) * ph;
             const col = p[3] || s.color;
@@ -1104,7 +1292,7 @@ const JS_RUNTIME: &str = r#"
       tt.hidden = true;
     };
 
-    const entry = { idx, el, m, st, visXr, visYr, renderChart, hide: hideHover };
+    const entry = { idx, el, m, st, visXr, visYr, visY2r, renderChart, hide: hideHover };
     tiles2D.push(entry);
 
     const clientToViewBox = (clientX, clientY) => {
@@ -1137,13 +1325,15 @@ const JS_RUNTIME: &str = r#"
 
     const findNearest = (vx, vyOrNull) => {
       const [x0, y0, pw, ph] = m.rect;
-      const xr = visXr(), yr = visYr();
+      const xr = visXr(), yr = visYr(), y2r = visY2r();
       let best = null, bestD2 = 28 * 28;
       for (const s of m.seriesDefs) {
+        const sYr = (s.ya === 1 && y2r) ? y2r : yr;
+        const sLogY = (s.ya === 1 && y2r) ? m.logY2 : m.logY;
         for (const p of s.pts) {
           if (!p) continue;
           const fx = dataToFrac(p[0], xr, m.logX);
-          const fy = dataToFrac(p[1], yr, m.logY);
+          const fy = dataToFrac(p[1], sYr, sLogY);
           if (fx === null || fy === null || fx < 0 || fx > 1 || fy < 0 || fy > 1) continue;
           const sx = x0 + fx * pw;
           const sy = y0 + (1 - fy) * ph;
@@ -1151,11 +1341,18 @@ const JS_RUNTIME: &str = r#"
           const d2 = vyOrNull === null ? dx * dx : dx * dx + (sy - vyOrNull) * (sy - vyOrNull);
           if (d2 <= bestD2) {
             bestD2 = d2;
-            best = { x: p[0], y: p[1], err: p[2], color: p[3] || s.color, label: s.label, sx, sy };
+            best = { x: p[0], y: p[1], err: p[2], ya: s.ya || 0, color: p[3] || s.color, label: s.label, sx, sy };
           }
         }
       }
       return best;
+    };
+
+    const formatSnapText = (snap) => {
+      const ySpec = (snap.ya === 1 && m.y2r) ? m.y2f : m.yf;
+      const yTag = !m.y2r ? "y" : (snap.ya === 1 ? "y2" : "y1");
+      const errTxt = snap.err !== null ? ` \u00b1 ${fmtDelta(snap.err, ySpec)}` : "";
+      return `x: ${fmtTick(snap.x, m.xf)}   ${yTag}: ${fmtTick(snap.y, ySpec)}${errTxt}`;
     };
 
     entry.renderLinkedX = (dataX) => {
@@ -1176,8 +1373,7 @@ const JS_RUNTIME: &str = r#"
         dot.setAttribute("fill", snap.color);
         halo.setAttribute("visibility", "visible");
         dot.setAttribute("visibility", "visible");
-        const errTxt = snap.err !== null ? ` \u00b1 ${fmt(snap.err)}` : "";
-        placeTooltip(snap.sx, snap.sy, snap.label, `x: ${fmt(snap.x)}   y: ${fmt(snap.y)}${errTxt}`);
+        placeTooltip(snap.sx, snap.sy, snap.label, formatSnapText(snap));
       } else {
         halo.setAttribute("visibility", "hidden");
         dot.setAttribute("visibility", "hidden");
@@ -1186,7 +1382,8 @@ const JS_RUNTIME: &str = r#"
     };
 
     // Initial vector render so subsequent drag/zoom transitions have zero style shift
-    renderChart();
+    // (preserve Rust-rendered initial SVG whenever Custom Rust closures are configured).
+    if (!m.hasCustomFmt) renderChart();
 
     ov.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
@@ -1306,7 +1503,7 @@ const JS_RUNTIME: &str = r#"
         if (m.group) tiles2D.forEach((t) => { if (t !== entry && t.m.group === m.group) t.hide(); });
         return;
       }
-      const xr = visXr(), yr = visYr();
+      const xr = visXr(), yr = visYr(), y2r = visY2r();
       const snap = findNearest(vx, vy);
       const cx = snap ? snap.sx : vx;
       const cy = snap ? snap.sy : vy;
@@ -1323,13 +1520,16 @@ const JS_RUNTIME: &str = r#"
         dot.setAttribute("fill", snap.color);
         halo.setAttribute("visibility", "visible");
         dot.setAttribute("visibility", "visible");
-        const errTxt = snap.err !== null ? ` \u00b1 ${fmt(snap.err)}` : "";
-        placeTooltip(snap.sx, snap.sy, snap.label, `x: ${fmt(snap.x)}   y: ${fmt(snap.y)}${errTxt}`);
+        placeTooltip(snap.sx, snap.sy, snap.label, formatSnapText(snap));
       } else {
         halo.setAttribute("visibility", "hidden");
         dot.setAttribute("visibility", "hidden");
-        const dataY = fracToData(1 - (vy - y0) / ph, yr, m.logY);
-        placeTooltip(vx, vy, "", `x: ${fmt(dataX)}   y: ${fmt(dataY)}`);
+        const fy = 1 - (vy - y0) / ph;
+        const dataY = fracToData(fy, yr, m.logY);
+        const ttLine = y2r
+          ? `x: ${fmtTick(dataX, m.xf)}   y1: ${fmtTick(dataY, m.yf)}   y2: ${fmtTick(fracToData(fy, y2r, m.logY2), m.y2f)}`
+          : `x: ${fmtTick(dataX, m.xf)}   y: ${fmtTick(dataY, m.yf)}`;
+        placeTooltip(vx, vy, "", ttLine);
       }
       if (m.group) {
         tiles2D.forEach((t) => { if (t !== entry && t.m.group === m.group) t.renderLinkedX(dataX); });
@@ -1520,96 +1720,125 @@ const JS_RUNTIME: &str = r#"
         }
       }
 
-      // Dynamic outer-axis labels drawn after 3D geometry so rotation keeps them on outer faces
+      // Dynamic outer-axis ticks & labels drawn after 3D geometry so rotation keeps them on outer faces
       const axisTexts = [m.xl, m.yl, m.zl];
-      if (axisTexts.some(Boolean)) {
-        const mins = [x0, y0, z0], maxs = [x1, y1, z1];
-        const baseDepth = project(mins[0], mins[1], mins[2], bds)[2];
-        const panelConst = [mins[0], mins[1], mins[2]];
-        for (let p = 0; p < 3; p++) {
-          const flipped = [...mins];
-          flipped[p] = maxs[p];
-          if (baseDepth < project(flipped[0], flipped[1], flipped[2], bds)[2]) {
-            panelConst[p] = maxs[p];
-          }
+      const axisFmts = [m.xf, m.yf, m.zf];
+      const mins = [x0, y0, z0], maxs = [x1, y1, z1];
+      const baseDepth = project(mins[0], mins[1], mins[2], bds)[2];
+      const panelConst = [mins[0], mins[1], mins[2]];
+      for (let p = 0; p < 3; p++) {
+        const flipped = [...mins];
+        flipped[p] = maxs[p];
+        if (baseDepth < project(flipped[0], flipped[1], flipped[2], bds)[2]) {
+          panelConst[p] = maxs[p];
         }
-        const cubeCenter = project(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1), bds);
-        const titleTop = m.title ? 34 : 10;
-        ctx.fillStyle = THEME.fg;
-        ctx.font = "13px sans-serif";
+      }
+      const cubeCenter = project(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1), bds);
+      const titleTop = m.title ? 34 : 10;
 
-        for (let axisIdx = 0; axisIdx < 3; axisIdx++) {
-          const labelText = axisTexts[axisIdx];
-          if (!labelText) continue;
-
-          let bestDSum = Infinity, bestYSum = Infinity;
-          let bestS = null, bestE = null;
-          for (let panelAxis = 0; panelAxis < 3; panelAxis++) {
-            if (panelAxis === axisIdx) continue;
-            const otherAxis = 3 - axisIdx - panelAxis;
-            for (const otherVal of [mins[otherAxis], maxs[otherAxis]]) {
-              const s = [...mins];
-              s[panelAxis] = panelConst[panelAxis];
-              s[otherAxis] = otherVal;
-              const e = [...s];
-              s[axisIdx] = mins[axisIdx];
-              e[axisIdx] = maxs[axisIdx];
-              const ps = project(s[0], s[1], s[2], bds);
-              const pe = project(e[0], e[1], e[2], bds);
-              const dSum = ps[2] + pe[2];
-              const ySum = ps[1] + pe[1];
-              if (dSum < bestDSum - 1e-5 || (Math.abs(dSum - bestDSum) <= 1e-5 && ySum < bestYSum)) {
-                bestDSum = dSum;
-                bestYSum = ySum;
-                bestS = ps;
-                bestE = pe;
-              }
+      for (let axisIdx = 0; axisIdx < 3; axisIdx++) {
+        let bestDSum = Infinity, bestYSum = Infinity;
+        let bestS = null, bestE = null, bestSWorld = null, bestEWorld = null;
+        for (let panelAxis = 0; panelAxis < 3; panelAxis++) {
+          if (panelAxis === axisIdx) continue;
+          const otherAxis = 3 - axisIdx - panelAxis;
+          for (const otherVal of [mins[otherAxis], maxs[otherAxis]]) {
+            const s = [...mins];
+            s[panelAxis] = panelConst[panelAxis];
+            s[otherAxis] = otherVal;
+            const e = [...s];
+            s[axisIdx] = mins[axisIdx];
+            e[axisIdx] = maxs[axisIdx];
+            const ps = project(s[0], s[1], s[2], bds);
+            const pe = project(e[0], e[1], e[2], bds);
+            const dSum = ps[2] + pe[2];
+            const ySum = ps[1] + pe[1];
+            if (dSum < bestDSum - 1e-5 || (Math.abs(dSum - bestDSum) <= 1e-5 && ySum < bestYSum)) {
+              bestDSum = dSum;
+              bestYSum = ySum;
+              bestS = ps;
+              bestE = pe;
+              bestSWorld = s;
+              bestEWorld = e;
             }
           }
+        }
 
-          if (!bestS || !bestE) continue;
-          const mx = 0.5 * (bestS[0] + bestE[0]), my = 0.5 * (bestS[1] + bestE[1]);
-          const outX = mx - cubeCenter[0], outY = my - cubeCenter[1];
-          const ex = bestE[0] - bestS[0], ey = bestE[1] - bestS[1];
-          const edgeLen = Math.hypot(ex, ey);
-          let nx, ny;
-          if (edgeLen >= 12) {
-            const cxN = -ey / edgeLen, cyN = ex / edgeLen;
-            if (cxN * outX + cyN * outY >= 0) { nx = cxN; ny = cyN; }
-            else { nx = -cxN; ny = -cyN; }
-          } else {
-            const outLen = Math.hypot(outX, outY);
-            if (outLen > 1e-6) { nx = outX / outLen; ny = outY / outLen; }
-            else { nx = 0; ny = 1; }
-          }
+        if (!bestS || !bestE || !bestSWorld || !bestEWorld) continue;
+        const mx = 0.5 * (bestS[0] + bestE[0]), my = 0.5 * (bestS[1] + bestE[1]);
+        const outX = mx - cubeCenter[0], outY = my - cubeCenter[1];
+        const ex = bestE[0] - bestS[0], ey = bestE[1] - bestS[1];
+        const edgeLen = Math.hypot(ex, ey);
+        let nx, ny;
+        if (edgeLen >= 12) {
+          const cxN = -ey / edgeLen, cyN = ex / edgeLen;
+          if (cxN * outX + cyN * outY >= 0) { nx = cxN; ny = cyN; }
+          else { nx = -cxN; ny = -cyN; }
+        } else {
+          const outLen = Math.hypot(outX, outY);
+          if (outLen > 1e-6) { nx = outX / outLen; ny = outY / outLen; }
+          else { nx = 0; ny = 1; }
+        }
 
-          let lx = mx + nx * 20;
-          let ly = my + ny * 18;
-          let align = "center", base = "middle";
-          if (Math.abs(nx) > 0.45) {
-            align = nx > 0 ? "left" : "right";
-            base = ny > 0.45 ? "top" : (ny < -0.45 ? "bottom" : "middle");
-          } else {
-            align = "center";
-            base = ny >= 0 ? "top" : "bottom";
-          }
+        let align = "center", base = "middle";
+        if (Math.abs(nx) > 0.45) {
+          align = nx > 0 ? "left" : "right";
+          base = ny > 0.45 ? "top" : (ny < -0.45 ? "bottom" : "middle");
+        } else {
+          align = "center";
+          base = ny >= 0 ? "top" : "bottom";
+        }
 
-          const tw = ctx.measureText(labelText).width;
-          const th = 14;
-          if (align === "left") lx = clamp(lx, 8, Math.max(8, cv.width - 8 - tw));
-          else if (align === "right") lx = clamp(lx, Math.min(cv.width - 8, 8 + tw), cv.width - 8);
-          else lx = clamp(lx, Math.min(cv.width - 8, 8 + tw / 2), Math.max(8, cv.width - 8 - tw / 2));
+        // Outer axis tick marks and formatted tick labels
+        const fmtSpec = axisFmts[axisIdx];
+        const ticks3D = computeTicks(bds[axisIdx], false, 3);
+        let maxTickW = 0;
+        ctx.font = "11px sans-serif";
+        ctx.fillStyle = THEME.fg;
+        ctx.strokeStyle = THEME.fg;
+        ctx.lineWidth = 1;
+        for (const tv of ticks3D) {
+          const tp = [...bestSWorld];
+          tp[axisIdx] = tv;
+          const pt = project(tp[0], tp[1], tp[2], bds);
+          ctx.beginPath();
+          ctx.moveTo(pt[0], pt[1]);
+          ctx.lineTo(pt[0] + nx * 4, pt[1] + ny * 4);
+          ctx.stroke();
 
-          if (base === "top") ly = clamp(ly, titleTop, Math.max(titleTop, cv.height - 8 - th));
-          else if (base === "bottom") ly = clamp(ly, Math.min(cv.height - 8, titleTop + th), cv.height - 8);
-          else ly = clamp(ly, Math.min(cv.height - 8, titleTop + th / 2), Math.max(titleTop, cv.height - 8 - th / 2));
-
+          const tStr = fmtTick(tv, fmtSpec);
+          maxTickW = Math.max(maxTickW, ctx.measureText(tStr).width);
+          let tx = pt[0] + nx * 8;
+          let ty = pt[1] + ny * 8;
+          tx = clamp(tx, 10, cv.width - 10);
+          ty = clamp(ty, titleTop, cv.height - 10);
           ctx.textAlign = align;
           ctx.textBaseline = base;
-          ctx.fillText(labelText, lx, ly);
+          ctx.fillText(tStr, tx, ty);
         }
-        ctx.textBaseline = "alphabetic";
+
+        const labelText = axisTexts[axisIdx];
+        if (!labelText) continue;
+
+        ctx.font = "13px sans-serif";
+        const lblOut = Math.max(28, 18 + Math.abs(nx) * maxTickW * 0.85);
+        let lx = mx + nx * lblOut;
+        let ly = my + ny * Math.max(26, 18 + Math.abs(ny) * 14);
+        const tw = ctx.measureText(labelText).width;
+        const th = 14;
+        if (align === "left") lx = clamp(lx, 8, Math.max(8, cv.width - 8 - tw));
+        else if (align === "right") lx = clamp(lx, Math.min(cv.width - 8, 8 + tw), cv.width - 8);
+        else lx = clamp(lx, Math.min(cv.width - 8, 8 + tw / 2), Math.max(8, cv.width - 8 - tw / 2));
+
+        if (base === "top") ly = clamp(ly, titleTop, Math.max(titleTop, cv.height - 8 - th));
+        else if (base === "bottom") ly = clamp(ly, Math.min(cv.height - 8, titleTop + th), cv.height - 8);
+        else ly = clamp(ly, Math.min(cv.height - 8, titleTop + th / 2), Math.max(titleTop, cv.height - 8 - th / 2));
+
+        ctx.textAlign = align;
+        ctx.textBaseline = base;
+        ctx.fillText(labelText, lx, ly);
       }
+      ctx.textBaseline = "alphabetic";
 
       // 3D Legend (respecting legendPos, actual Canvas font metrics, clamping & truncation)
       const items3D = [
@@ -1774,9 +2003,24 @@ mod tests {
                         PointData::new(2.0, 25.0).with_y_err(5.0),
                     ]),
                 )
+                .add_series(
+                    Series::new(
+                        "Phase",
+                        SeriesStyle::Line {
+                            width: 2,
+                            color: Some([30, 136, 229]),
+                        },
+                    )
+                    .on_secondary_y_axis()
+                    .with_points([(1.0, -45.0), (2.0, -90.0)]),
+                )
                 .with_legend_position(LegendPosition::Hidden)
                 .x_label("Time")
                 .y_label("Counts")
+                .y2_label("Phase")
+                .with_x_tick_format(TickFormat::minutes_seconds())
+                .with_y_tick_format(TickFormat::fixed(1))
+                .with_y2_tick_format(TickFormat::unit_fixed(0, "°"))
                 .with_linked_x_group("g1"),
         );
 
@@ -1797,6 +2041,8 @@ mod tests {
                     )
                     .with_points([Point3D::new(0.0, 1.0, 2.0), Point3D::new(1.0, 2.0, 3.0)]),
                 )
+                .with_x_tick_format(TickFormat::unit_fixed(1, " m"))
+                .with_z_tick_format(TickFormat::scientific(1))
                 .with_legend_position(LegendPosition::UpperLeft),
         );
 
@@ -1829,6 +2075,10 @@ mod tests {
         assert!(html.contains("\"legendPos\":\"hidden\""));
         assert!(html.contains("\"kind\":\"bars\""));
         assert!(html.contains("\"surfaces\":[{"));
+        assert!(html.contains("\"ya\":1"));
+        assert!(html.contains("\"y2l\":\"Phase\""));
+        assert!(html.contains("\"k\":\"tms\""));
+        assert!(html.contains("\"k\":\"sci\""));
         assert!(html.contains("<svg"));
         assert!(html.contains("canvas-3d"));
         assert!(html.contains("canvas-img"));

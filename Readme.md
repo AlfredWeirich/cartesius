@@ -17,6 +17,7 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 - **Interactive depth-sorted 3D charts & surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`) plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
 - **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
 - **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
+- **Secondary right Y-axis & custom tick formatters** – assign any 2D series to the right Y axis via `Series::on_secondary_y_axis()` (with independent linear/log scaling and bounds) and format 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) ticks & tooltips via `TickFormat` (`Fixed`, `Scientific`, `Unit`, `Si`, `Percent`, `Time`, `Custom`).
 - **Direct SVG, PNG & GIF export** – `MultiChart::export(path, width, height, ExportFormat)` renders the full grid headlessly to `Svg`, `Png`, static `Gif`, or turntable `AnimatedGif`.
 - **Light & dark themes** – configurable `ChartTheme` (`ChartTheme::light()`, `ChartTheme::dark()`, or custom RGB palettes) across 2D charts, 3D charts, and image tiles.
 - **Vertical error bars (`±σ`)** – `PointData::with_y_err(err)` renders viewport-clipped vertical uncertainty bars with end caps underneath both `Scatter` and `Line` series, includes them in linear and log-safe auto-scaling, and shows `y ± err` in the 2D hover tooltip.
@@ -292,6 +293,45 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+### 4. Secondary Y-Axis & Custom Tick Formatters (2D & 3D)
+
+Plot two independent vertical scales in one `SingleChart` via `Series::on_secondary_y_axis()`, and format tick labels and hover tooltips consistently across native `iced`, SVG/PNG/GIF, and HTML browser exports via `TickFormat`:
+
+```rust
+use cartesius::{
+    Chart3D, GridItem, MultiChart, Series, SeriesStyle, SingleChart, Surface3D, TickFormat,
+    run_static,
+};
+
+fn main() -> iced::Result {
+    let temp = Series::new("Temp", SeriesStyle::Line { width: 2, color: Some([229, 57, 53]) })
+        .with_points([(0.0, 21.5), (600.0, 48.0), (1200.0, 62.5)]);
+    let pressure = Series::new("Pressure", SeriesStyle::Line { width: 2, color: Some([30, 136, 229]) })
+        .on_secondary_y_axis()
+        .with_points([(0.0, 101_300.0), (600.0, 125_000.0), (1200.0, 118_000.0)]);
+
+    let dual = SingleChart::new("Reactor Run")
+        .series(vec![temp, pressure])
+        .x_label("Elapsed")
+        .y_label("Temp")
+        .y2_label("Pressure")
+        .with_x_tick_format(TickFormat::minutes_seconds())
+        .with_y_tick_format(TickFormat::unit_fixed(1, " °C"))
+        .with_y2_tick_format(TickFormat::si(1, "Pa"));
+
+    let thermal_3d = Chart3D::new("3D Profile")
+        .add_surface(Surface3D::from_fn("T", (-5.0, 5.0), (-5.0, 5.0), 16, 16, |x, y| 300.0 + x * x + y * y))
+        .labels("X", "Y", "T")
+        .with_x_tick_format(TickFormat::unit_fixed(0, " mm"))
+        .with_z_tick_format(TickFormat::unit_fixed(0, " K"));
+
+    run_static(
+        "Dual Y & Custom Ticks",
+        MultiChart::new(vec![GridItem::from(dual), GridItem::from(thermal_3d)]).with_columns(2),
+    )
+}
+```
+
 ---
 
 ## Running the Examples
@@ -299,6 +339,7 @@ fn main() -> std::io::Result<()> {
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example dual_axis_and_ticks
 cargo run --example surface_and_bars
 cargo run --example browser_export
 cargo run --example nonmodal_session
@@ -320,11 +361,13 @@ cargo run --example scatter3d_rotate
 | `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
 | `SeriesStyle` | `Line { width, color }`, `Scatter { radius, filled, color }`, or `Bars { bar_width, color }`. |
-| `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`) and `Series::histogram(...)` binning helper. |
+| `YAxis` | Binds a 2D `Series` to the left `Primary` (default) or right `Secondary` Y axis (`on_secondary_y_axis()`). |
+| `TickFormat` / `TimeFormat` | Configurable 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) tick & tooltip formatter (`Auto`, `Fixed`, `Scientific`, `Unit`, `Si`, `Percent`, `Time`, `Custom`). |
+| `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`), Y-axis selector, and `Series::histogram(...)` binning helper. |
 | `LegendPosition` | Per-chart legend placement (`UpperLeft`, `UpperRight`, `LowerLeft`, `LowerRight`, `Hidden`). |
-| `SingleChart` | 2D Cartesian chart with title, axis labels, rotated −90° Y-axis label, configurable margins (`with_y_label_area_size`, `with_x_label_area_size`), linear/log axes, legend position, linked X-axis groups, and manual or auto-scaled bounds. |
+| `SingleChart` | 2D Cartesian chart with title, axis labels (rotated −90° left Y and +90° right Y2), configurable margins, linear/log primary & secondary Y axes, custom tick formatters, legend position, linked X-axis groups, and manual or auto-scaled bounds. |
 | `Surface3D` / `ColorMap` | 3D height-field surface mesh (`from_fn`, `try_from_grid`, wireframe, alpha) with built-in colormaps (`Viridis`, `Plasma`, `Turbo`, `Grayscale`). |
-| `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers and `Surface3D` meshes, legend position, and local mouse drag/zoom. |
+| `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers and `Surface3D` meshes, per-axis `TickFormat`, legend position, and local mouse drag/zoom. |
 | `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |
 | `ExportFormat` | Unified export format selector (`Svg`, `Png`, `Gif`, `AnimatedGif { frames, frame_delay_ms }`). |

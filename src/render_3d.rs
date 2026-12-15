@@ -311,6 +311,10 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         pb.into_matrix()
     });
 
+    let x_fmt_fn = |v: &f32| chart.x_tick_format().format(*v);
+    let y_fmt_fn = |v: &f32| chart.y_tick_format().format(*v);
+    let z_fmt_fn = |v: &f32| chart.z_tick_format().format(*v);
+
     let mut axis_conf = chart_ctx.configure_axes();
     axis_conf
         .axis_panel_style(theme.grid_rgba())
@@ -319,14 +323,30 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         .label_style(("sans-serif", 12).into_font().color(&fg))
         .max_light_lines(3);
 
+    if !chart.x_tick_format().is_auto() {
+        axis_conf.x_formatter(&x_fmt_fn);
+    }
+    if !chart.y_tick_format().is_auto() {
+        axis_conf.y_formatter(&y_fmt_fn);
+    }
+    if !chart.z_tick_format().is_auto() {
+        axis_conf.z_formatter(&z_fmt_fn);
+    }
+
     if chart.x_label.is_some() {
         axis_conf.x_labels(3);
+    } else if !chart.x_tick_format().is_auto() {
+        axis_conf.x_labels(4);
     }
     if chart.y_label.is_some() {
         axis_conf.y_labels(3);
+    } else if !chart.y_tick_format().is_auto() {
+        axis_conf.y_labels(4);
     }
     if chart.z_label.is_some() {
         axis_conf.z_labels(3);
+    } else if !chart.z_tick_format().is_auto() {
+        axis_conf.z_labels(4);
     }
 
     if let Err(err) = axis_conf.draw() {
@@ -609,12 +629,19 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         chart.y_label.as_deref(),
         chart.z_label.as_deref(),
     ];
+    let tick_formats = [
+        chart.x_tick_format(),
+        chart.y_tick_format(),
+        chart.z_tick_format(),
+    ];
     for (idx, label) in labels.into_iter().enumerate() {
         let (Some(text), Some((p0, p1))) = (label, projected_axis_edges[idx]) else {
             continue;
         };
+        let est_chars = tick_formats[idx].estimated_max_chars();
+        let offset_x = (46.0 + (est_chars.saturating_sub(5) as f64) * 4.5).clamp(46.0, 80.0);
         let (pos, h_pos, v_pos) =
-            compute_axis_label_placement(p0, p1, center_local, 46.0, 30.0);
+            compute_axis_label_placement(p0, p1, center_local, offset_x, 30.0);
         let mut style = ("sans-serif", 14).into_font().color(&fg);
         style.pos = Pos::new(h_pos, v_pos);
         let backend_w = area
@@ -796,5 +823,37 @@ mod tests {
         let portrait = safe_projection_scale(0.95, 300, 600);
         assert!(portrait > 0.85 && portrait <= 0.89, "portrait={portrait}");
         assert!((safe_projection_scale(0.7, 300, 600) - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn draw_single_chart_3d_applies_custom_tick_formats_to_svg() {
+        use crate::model::{Surface3D, TickFormat};
+
+        let surface = Surface3D::from_fn("Thermal", (0.0, 10.0), (0.0, 10.0), 4, 4, |x, y| {
+            300.0 + x + y
+        });
+        let chart = Chart3D::new("3D Ticks")
+            .add_surface(surface)
+            .labels("Width", "Depth", "Temp")
+            .with_x_tick_format(TickFormat::unit_fixed(0, " mm"))
+            .with_y_tick_format(TickFormat::unit_fixed(0, " cm"))
+            .with_z_tick_format(TickFormat::unit_fixed(0, " K"));
+
+        let cam = Camera3DView {
+            pitch: 0.5,
+            yaw: 0.5,
+            base_scale: 0.7,
+            zoom: 1.0,
+            pan: (0.0, 0.0, 0.0),
+        };
+        let mut svg = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg, (480, 360)).into_drawing_area();
+            draw_single_chart_3d(&chart, cam, &root, &ChartTheme::light());
+            root.present().expect("present 3d svg");
+        }
+        assert!(svg.contains("mm"), "expected formatted 3D X unit ticks in SVG");
+        assert!(svg.contains("cm"), "expected formatted 3D Y unit ticks in SVG");
+        assert!(svg.contains(" K"), "expected formatted 3D Z unit ticks in SVG");
     }
 }

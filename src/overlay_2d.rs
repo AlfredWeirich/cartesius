@@ -8,10 +8,10 @@ use iced::widget::canvas::{Frame, Path, Stroke, Text};
 use iced::{Color, Point, Size};
 
 use crate::layout::{
-    View2DTransform, data_to_screen_frac, find_nearest_point_2d, resolve_2d_bounds_with_view,
+    View2DTransform, data_to_screen_frac, find_nearest_point_2d, resolve_2d_bounds_dual_with_view,
     screen_frac_to_data,
 };
-use crate::model::SingleChart;
+use crate::model::{SingleChart, TickFormat, YAxis};
 use crate::theme::ChartTheme;
 
 /// Maximum pixel distance from the cursor within which the crosshair snaps to a data point.
@@ -82,10 +82,11 @@ pub(crate) fn draw_2d_overlay(
         return;
     };
 
-    let (x_range, y_range) = resolve_2d_bounds_with_view(chart, view);
+    let (x_range, y_range, y2_range_opt) = resolve_2d_bounds_dual_with_view(chart, view);
     let [fr, fg, fb] = theme.foreground;
     let crosshair_color = Color::from_rgba8(fr, fg, fb, 0.42);
     let crosshair_stroke = Stroke::default().with_width(1.0).with_color(crosshair_color);
+    let has_y2 = y2_range_opt.is_some();
 
     match hover_state {
         Hover2D::Local { x, y } => {
@@ -112,7 +113,13 @@ pub(crate) fn draw_2d_overlay(
                 } else {
                     Some(m.series_label.as_str())
                 };
-                let line2 = format_point_coords(m.x, m.y, m.y_err);
+                let (y_fmt, y_tag) = match (has_y2, m.y_axis) {
+                    (false, _) => (chart.y_tick_format(), "y"),
+                    (true, YAxis::Primary) => (chart.y_tick_format(), "y1"),
+                    (true, YAxis::Secondary) => (chart.y2_tick_format(), "y2"),
+                };
+                let line2 =
+                    format_point_coords_with(m.x, m.y, m.y_err, chart.x_tick_format(), y_fmt, y_tag);
                 draw_tooltip(
                     frame,
                     Point::new(m.screen_x, m.screen_y),
@@ -125,8 +132,22 @@ pub(crate) fn draw_2d_overlay(
                 let fx = f64::from((x - plot_x0) / plot_w);
                 let fy = f64::from(1.0 - (y - plot_y0) / plot_h);
                 let data_x = screen_frac_to_data(fx, x_range, chart.log_x());
-                let data_y = screen_frac_to_data(fy, y_range, chart.log_y());
-                let line = format!("x: {}   y: {}", format_coord(data_x), format_coord(data_y));
+                let data_y1 = screen_frac_to_data(fy, y_range, chart.log_y());
+                let line = if let Some(y2_range) = y2_range_opt {
+                    let data_y2 = screen_frac_to_data(fy, y2_range, chart.log_y2());
+                    format!(
+                        "x: {}   y1: {}   y2: {}",
+                        chart.x_tick_format().format(data_x),
+                        chart.y_tick_format().format(data_y1),
+                        chart.y2_tick_format().format(data_y2),
+                    )
+                } else {
+                    format!(
+                        "x: {}   y: {}",
+                        chart.x_tick_format().format(data_x),
+                        chart.y_tick_format().format(data_y1),
+                    )
+                };
                 draw_tooltip(frame, Point::new(x, y), plot_rect, None, &line, theme);
             }
         }
@@ -149,7 +170,13 @@ pub(crate) fn draw_2d_overlay(
                 } else {
                     Some(m.series_label.as_str())
                 };
-                let line2 = format_point_coords(m.x, m.y, m.y_err);
+                let (y_fmt, y_tag) = match (has_y2, m.y_axis) {
+                    (false, _) => (chart.y_tick_format(), "y"),
+                    (true, YAxis::Primary) => (chart.y_tick_format(), "y1"),
+                    (true, YAxis::Secondary) => (chart.y2_tick_format(), "y2"),
+                };
+                let line2 =
+                    format_point_coords_with(m.x, m.y, m.y_err, chart.x_tick_format(), y_fmt, y_tag);
                 draw_tooltip(
                     frame,
                     Point::new(m.screen_x, m.screen_y),
@@ -258,19 +285,34 @@ fn draw_tooltip(
     }
 }
 
-/// Formats a snapped 2D point's coordinates and optional vertical uncertainty (`± y_err`) for
-/// tooltip display.
+/// Formats a snapped 2D point's coordinates and optional vertical uncertainty (`± y_err`) using
+/// explicit [`TickFormat`] instances and a vertical axis tag (`"y"`, `"y1"`, or `"y2"`).
 #[must_use]
-pub(crate) fn format_point_coords(x: f32, y: f32, y_err: Option<f32>) -> String {
+pub(crate) fn format_point_coords_with(
+    x: f32,
+    y: f32,
+    y_err: Option<f32>,
+    x_fmt: &TickFormat,
+    y_fmt: &TickFormat,
+    y_tag: &str,
+) -> String {
     match y_err.filter(|e| e.is_finite() && *e > 0.0) {
         Some(err) => format!(
-            "x: {}   y: {} \u{00b1} {}",
-            format_coord(x),
-            format_coord(y),
-            format_coord(err)
+            "x: {}   {y_tag}: {} \u{00b1} {}",
+            x_fmt.format(x),
+            y_fmt.format(y),
+            y_fmt.format_delta(err),
         ),
-        None => format!("x: {}   y: {}", format_coord(x), format_coord(y)),
+        None => format!("x: {}   {y_tag}: {}", x_fmt.format(x), y_fmt.format(y)),
     }
+}
+
+/// Formats a snapped 2D point's coordinates and optional vertical uncertainty (`± y_err`) with
+/// adaptive formatting for unit tests and default callers.
+#[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn format_point_coords(x: f32, y: f32, y_err: Option<f32>) -> String {
+    format_point_coords_with(x, y, y_err, &TickFormat::Auto, &TickFormat::Auto, "y")
 }
 
 /// Formats a floating-point coordinate concisely for 2D tooltip display.
@@ -279,22 +321,9 @@ pub(crate) fn format_point_coords(x: f32, y: f32, y_err: Option<f32>) -> String 
 /// (`< 0.001`) magnitudes, and trims trailing fractional zeros (normalizing `-0` to `"0"`)
 /// otherwise.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format_coord(value: f32) -> String {
-    if !value.is_finite() {
-        return value.to_string();
-    }
-    let abs = value.abs();
-    if abs >= 10_000.0 || (abs > 0.0 && abs < 0.001) {
-        format!("{value:.2e}")
-    } else {
-        let s = format!("{value:.3}");
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" {
-            "0".to_owned()
-        } else {
-            trimmed.to_owned()
-        }
-    }
+    crate::model::format_adaptive_f32(value)
 }
 
 #[cfg(test)]
@@ -321,6 +350,28 @@ mod tests {
         assert_eq!(
             format_point_coords(2.0, 12.5, Some(f32::NAN)),
             "x: 2   y: 12.5"
+        );
+    }
+
+    #[test]
+    fn format_point_coords_with_applies_tick_formats_and_safe_deltas() {
+        let time_x = TickFormat::minutes_seconds();
+        let temp_y = TickFormat::unit_fixed(1, " °C");
+        assert_eq!(
+            format_point_coords_with(90.0, 21.5, Some(0.5), &time_x, &temp_y, "y1"),
+            "x: 01:30   y1: 21.5 °C ± 0.5 °C"
+        );
+
+        let si_y2 = TickFormat::si(1, "Pa");
+        let dur_y = TickFormat::hours_minutes_seconds();
+        assert_eq!(
+            format_point_coords_with(1.0, 2400.0, Some(150.0), &TickFormat::Auto, &si_y2, "y2"),
+            "x: 1   y2: 2.4 kPa ± 150.0 Pa"
+        );
+        // Time delta renders as seconds rather than HH:MM:SS clock time
+        assert_eq!(
+            format_point_coords_with(0.0, 3661.0, Some(2.5), &TickFormat::Auto, &dur_y, "y"),
+            "x: 0   y: 01:01:01 ± 2.5 s"
         );
     }
 }

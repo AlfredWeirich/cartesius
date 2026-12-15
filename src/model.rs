@@ -6,9 +6,449 @@
 //! [`SingleChart::try_with_x_range`], and bounded sliding windows in [`Series`] / [`Series3D`]).
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::fmt::Write as _;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use crate::error::CartesiusError;
+
+/// Formats an `f32` value concisely using adaptive decimal or scientific notation.
+///
+/// Uses scientific notation (`1.23e4`, `1.23e-4`) for magnitudes `>= 10_000.0` or non-zero
+/// magnitudes `< 0.001`, trims trailing fractional zeros otherwise, and normalizes `-0` to `"0"`.
+#[must_use]
+pub(crate) fn format_adaptive_f32(value: f32) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let abs = value.abs();
+    if abs >= 10_000.0 || (abs > 0.0 && abs < 0.001) {
+        clean_negative_zero(format!("{value:.2e}"))
+    } else {
+        let s = format!("{value:.3}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
+/// Strips a leading `'-'` whenever a formatted number evaluates to zero (e.g. `"-0.00"`, `"-0.00e0"`).
+fn clean_negative_zero(s: String) -> String {
+    if let Some(rest) = s.strip_prefix('-') {
+        let mantissa = rest.split(['e', 'E']).next().unwrap_or(rest);
+        if !mantissa.is_empty() && mantissa.chars().all(|c| c == '0' || c == '.') {
+            return rest.to_owned();
+        }
+    }
+    s
+}
+
+/// Formats `value` with `decimals` fractional digits (clamped to `<= 12`) and normalizes `-0`.
+fn format_fixed_clean(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let d = decimals.min(12);
+    clean_negative_zero(format!("{value:.d$}"))
+}
+
+/// Formats `value` in scientific notation with `decimals` fractional digits and normalizes `-0`.
+fn format_scientific_clean(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let d = decimals.min(12);
+    clean_negative_zero(format!("{value:.d$e}"))
+}
+
+/// Converts whole days since Unix epoch (`1970-01-01`) into proleptic Gregorian `(year, month, day)`.
+///
+/// Uses Howard Hinnant's Euclidean civil-calendar algorithm with pure integer arithmetic so pre-1970
+/// and modern dates are exact without external date crates.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + i64::from(m <= 2);
+    (year, m, d)
+}
+
+/// Formats a floating-point axis tick value using an SI metric prefix (`y` through `Y`).
+fn format_si(value: f32, decimals: usize, unit: &str) -> String {
+    const PREFIXES: [&str; 17] = [
+        "y", "z", "a", "f", "p", "n", "µ", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y",
+    ];
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let abs = f64::from(value).abs();
+    if abs == 0.0 {
+        let num = format_fixed_clean(0.0, decimals);
+        return if unit.is_empty() {
+            num
+        } else {
+            format!("{num} {unit}")
+        };
+    }
+
+    let exp3 = (abs.log10().floor() as i32).div_euclid(3);
+    if (-8..=8).contains(&exp3) {
+        let scaled = f64::from(value) / 10_f64.powi(exp3 * 3);
+        let num = format_fixed_clean(scaled, decimals);
+        let prefix = PREFIXES[(exp3 + 8) as usize];
+        if prefix.is_empty() && unit.is_empty() {
+            num
+        } else {
+            format!("{num} {prefix}{unit}")
+        }
+    } else {
+        let num = format_scientific_clean(f64::from(value), decimals);
+        if unit.is_empty() {
+            num
+        } else {
+            format!("{num} {unit}")
+        }
+    }
+}
+
+/// Time/date formatting presets for axis ticks without external crate dependencies.
+///
+/// Because plot coordinates are stored in `f32` (~7 significant digits), large raw Unix timestamps
+/// (around `1.8e9`) lose sub-minute resolution if stored directly as `f32`. Use
+/// [`TimeFormat::UnixOffset`] with relative seconds since `base_unix_secs` to retain full
+/// second-level precision in UTC timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeFormat {
+    /// Elapsed seconds formatted as `MM:SS` (or `-MM:SS` for negative values).
+    MinutesSeconds,
+    /// Elapsed seconds formatted as `HH:MM:SS` (or `-HH:MM:SS` for negative values).
+    HoursMinutesSeconds,
+    /// Seconds offset relative to `base_unix_secs` (64-bit UTC Unix epoch), formatted as
+    /// `YYYY-MM-DD HH:MM:SS` when `show_date` is `true` or `HH:MM:SS` when `false`.
+    UnixOffset {
+        /// Reference UTC Unix timestamp in seconds (`x = 0.0` maps to this instant).
+        base_unix_secs: i64,
+        /// When `true`, prepends the UTC calendar date (`YYYY-MM-DD HH:MM:SS`).
+        show_date: bool,
+    },
+}
+
+impl TimeFormat {
+    /// Formats a tick value `v` (in seconds) according to this time/date preset.
+    #[must_use]
+    pub fn format(self, value: f32) -> String {
+        if !value.is_finite() {
+            return value.to_string();
+        }
+        match self {
+            Self::MinutesSeconds => {
+                let total_secs = value.round() as i64;
+                let sign = if total_secs < 0 { "-" } else { "" };
+                let abs = total_secs.unsigned_abs();
+                let mins = abs / 60;
+                let secs = abs % 60;
+                format!("{sign}{mins:02}:{secs:02}")
+            }
+            Self::HoursMinutesSeconds => {
+                let total_secs = value.round() as i64;
+                let sign = if total_secs < 0 { "-" } else { "" };
+                let abs = total_secs.unsigned_abs();
+                let hours = abs / 3_600;
+                let mins = (abs % 3_600) / 60;
+                let secs = abs % 60;
+                format!("{sign}{hours:02}:{mins:02}:{secs:02}")
+            }
+            Self::UnixOffset {
+                base_unix_secs,
+                show_date,
+            } => {
+                let total_secs = base_unix_secs.saturating_add(value.round() as i64);
+                let sec_of_day = total_secs.rem_euclid(86_400);
+                let h = sec_of_day / 3_600;
+                let m = (sec_of_day % 3_600) / 60;
+                let s = sec_of_day % 60;
+                if show_date {
+                    let days = total_secs.div_euclid(86_400);
+                    let (year, month, day) = civil_from_days(days);
+                    let mut out = String::with_capacity(20);
+                    let _ = write!(out, "{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}");
+                    out
+                } else {
+                    format!("{h:02}:{m:02}:{s:02}")
+                }
+            }
+        }
+    }
+}
+
+/// Configurable axis tick and hover-tooltip formatter shared across 2D (`SingleChart`, primary
+/// and secondary Y axes) and 3D (`Chart3D`) charts.
+///
+/// Built-in variants automatically serialize to the interactive HTML/SVG browser export runtime as
+/// well as native `iced`, SVG, PNG, and GIF renderers. The [`TickFormat::Custom`] variant runs in
+/// all Rust renderers (and initial browser SVG output), falling back to adaptive formatting when
+/// dynamically zoomed/panned in the browser.
+#[derive(Clone, Default)]
+pub enum TickFormat {
+    /// Default formatting: preserves native `plotters` formatting on chart axes (including log ticks)
+    /// and adaptive compact formatting in tooltips.
+    #[default]
+    Auto,
+    /// Fixed decimal precision (e.g. `Fixed(2)` formats `3.5` as `"3.50"`).
+    Fixed(usize),
+    /// Scientific notation with explicit fractional digits (e.g. `Scientific(2)` -> `"1.25e-3"`).
+    Scientific(usize),
+    /// Appends a unit suffix with optional fixed decimal precision (e.g. `"21.5 °C"`).
+    Unit {
+        /// Optional decimal places; when `None`, uses adaptive trimmed notation before `suffix`.
+        decimals: Option<usize>,
+        /// Suffix appended verbatim after the formatted number (include a leading space if desired).
+        suffix: String,
+    },
+    /// Formats values with SI metric prefixes (`y`..`Y`), e.g. `Si { decimals: 1, unit: "Hz" }` -> `"2.4 kHz"`.
+    Si {
+        /// Number of decimal places shown on the scaled mantissa.
+        decimals: usize,
+        /// Base unit symbol following the SI prefix (e.g. `"Hz"`, `"V"`, `"m"`).
+        unit: String,
+    },
+    /// Multiplies values by `100.0` and appends `'%'` (e.g. `0.125` -> `"12.5%"`).
+    Percent {
+        /// Number of decimal places after multiplying by `100.0`.
+        decimals: usize,
+    },
+    /// Formats values as elapsed durations or UTC timestamps relative to a base epoch.
+    Time(TimeFormat),
+    /// Arbitrary thread-safe Rust formatting closure (`Arc<dyn Fn(f32) -> String + Send + Sync>`).
+    Custom(Arc<dyn Fn(f32) -> String + Send + Sync>),
+}
+
+impl fmt::Debug for TickFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("TickFormat::Auto"),
+            Self::Fixed(d) => f.debug_tuple("TickFormat::Fixed").field(d).finish(),
+            Self::Scientific(d) => f.debug_tuple("TickFormat::Scientific").field(d).finish(),
+            Self::Unit { decimals, suffix } => f
+                .debug_struct("TickFormat::Unit")
+                .field("decimals", decimals)
+                .field("suffix", suffix)
+                .finish(),
+            Self::Si { decimals, unit } => f
+                .debug_struct("TickFormat::Si")
+                .field("decimals", decimals)
+                .field("unit", unit)
+                .finish(),
+            Self::Percent { decimals } => f
+                .debug_struct("TickFormat::Percent")
+                .field("decimals", decimals)
+                .finish(),
+            Self::Time(t) => f.debug_tuple("TickFormat::Time").field(t).finish(),
+            Self::Custom(_) => f.debug_tuple("TickFormat::Custom").field(&"<fn>").finish(),
+        }
+    }
+}
+
+impl PartialEq for TickFormat {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Auto, Self::Auto) => true,
+            (Self::Fixed(a), Self::Fixed(b)) => a == b,
+            (Self::Scientific(a), Self::Scientific(b)) => a == b,
+            (
+                Self::Unit {
+                    decimals: da,
+                    suffix: sa,
+                },
+                Self::Unit {
+                    decimals: db,
+                    suffix: sb,
+                },
+            ) => da == db && sa == sb,
+            (
+                Self::Si {
+                    decimals: da,
+                    unit: ua,
+                },
+                Self::Si {
+                    decimals: db,
+                    unit: ub,
+                },
+            ) => da == db && ua == ub,
+            (Self::Percent { decimals: da }, Self::Percent { decimals: db }) => da == db,
+            (Self::Time(ta), Self::Time(tb)) => ta == tb,
+            (Self::Custom(fa), Self::Custom(fb)) => Arc::ptr_eq(fa, fb),
+            _ => false,
+        }
+    }
+}
+
+impl TickFormat {
+    /// Creates a fixed-precision tick formatter (`TickFormat::Fixed`).
+    #[must_use]
+    pub fn fixed(decimals: usize) -> Self {
+        Self::Fixed(decimals)
+    }
+
+    /// Creates a scientific-notation tick formatter (`TickFormat::Scientific`).
+    #[must_use]
+    pub fn scientific(decimals: usize) -> Self {
+        Self::Scientific(decimals)
+    }
+
+    /// Creates a unit-suffixed tick formatter using adaptive numeric precision.
+    #[must_use]
+    pub fn unit(suffix: impl Into<String>) -> Self {
+        Self::Unit {
+            decimals: None,
+            suffix: suffix.into(),
+        }
+    }
+
+    /// Creates a unit-suffixed tick formatter with fixed decimal precision.
+    #[must_use]
+    pub fn unit_fixed(decimals: usize, suffix: impl Into<String>) -> Self {
+        Self::Unit {
+            decimals: Some(decimals),
+            suffix: suffix.into(),
+        }
+    }
+
+    /// Creates an SI-prefixed tick formatter (e.g. `TickFormat::si(1, "Hz")` -> `"2.4 kHz"`).
+    #[must_use]
+    pub fn si(decimals: usize, unit: impl Into<String>) -> Self {
+        Self::Si {
+            decimals,
+            unit: unit.into(),
+        }
+    }
+
+    /// Creates a percentage tick formatter (`0.25` with `decimals = 1` -> `"25.0%"`).
+    #[must_use]
+    pub fn percent(decimals: usize) -> Self {
+        Self::Percent { decimals }
+    }
+
+    /// Creates a `MM:SS` elapsed-seconds formatter.
+    #[must_use]
+    pub fn minutes_seconds() -> Self {
+        Self::Time(TimeFormat::MinutesSeconds)
+    }
+
+    /// Creates an `HH:MM:SS` elapsed-seconds formatter.
+    #[must_use]
+    pub fn hours_minutes_seconds() -> Self {
+        Self::Time(TimeFormat::HoursMinutesSeconds)
+    }
+
+    /// Creates a UTC timestamp formatter for `x` offsets in seconds relative to `base_unix_secs`.
+    #[must_use]
+    pub fn unix_offset(base_unix_secs: i64, show_date: bool) -> Self {
+        Self::Time(TimeFormat::UnixOffset {
+            base_unix_secs,
+            show_date,
+        })
+    }
+
+    /// Wraps a custom closure into a shareable [`TickFormat::Custom`].
+    #[must_use]
+    pub fn custom<F>(f: F) -> Self
+    where
+        F: Fn(f32) -> String + Send + Sync + 'static,
+    {
+        Self::Custom(Arc::new(f))
+    }
+
+    /// Returns `true` if this formatter is [`TickFormat::Auto`].
+    #[must_use]
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Formats a single axis tick or coordinate value as a human-readable string.
+    #[must_use]
+    pub fn format(&self, value: f32) -> String {
+        if !value.is_finite() {
+            return value.to_string();
+        }
+        match self {
+            Self::Auto => format_adaptive_f32(value),
+            Self::Fixed(d) => format_fixed_clean(f64::from(value), *d),
+            Self::Scientific(d) => format_scientific_clean(f64::from(value), *d),
+            Self::Unit { decimals, suffix } => {
+                let num = match decimals {
+                    Some(d) => format_fixed_clean(f64::from(value), *d),
+                    None => format_adaptive_f32(value),
+                };
+                format!("{num}{suffix}")
+            }
+            Self::Si { decimals, unit } => format_si(value, *decimals, unit),
+            Self::Percent { decimals } => {
+                let num = format_fixed_clean(f64::from(value) * 100.0, *decimals);
+                format!("{num}%")
+            }
+            Self::Time(tf) => tf.format(value),
+            Self::Custom(f) => f(value),
+        }
+    }
+
+    /// Formats an uncertainty / delta magnitude (`± y_err`) compatibly with this axis formatter.
+    ///
+    /// Relative time/date and custom affine closures avoid nonsensical clock/date formatting on
+    /// uncertainty bars by displaying elapsed seconds (`"± 1.5 s"`) or adaptive numbers.
+    #[must_use]
+    pub(crate) fn format_delta(&self, delta: f32) -> String {
+        match self {
+            Self::Time(_) => format!("{} s", format_adaptive_f32(delta)),
+            Self::Custom(_) => format_adaptive_f32(delta),
+            other => other.format(delta),
+        }
+    }
+
+    /// Estimates a conservative upper-bound character count for layout margin / label-offset sizing.
+    #[must_use]
+    pub(crate) fn estimated_max_chars(&self) -> usize {
+        match self {
+            Self::Auto => 5,
+            Self::Fixed(d) => 5 + (*d).min(12),
+            Self::Scientific(d) => 6 + (*d).min(12),
+            Self::Unit { decimals, suffix } => {
+                5 + decimals.unwrap_or(2).min(12) + suffix.chars().count()
+            }
+            Self::Si { decimals, unit } => 6 + (*decimals).min(12) + unit.chars().count(),
+            Self::Percent { decimals } => 6 + (*decimals).min(12),
+            Self::Time(TimeFormat::MinutesSeconds) => 6,
+            Self::Time(TimeFormat::HoursMinutesSeconds) => 9,
+            Self::Time(TimeFormat::UnixOffset {
+                show_date: false, ..
+            }) => 8,
+            Self::Time(TimeFormat::UnixOffset {
+                show_date: true, ..
+            }) => 19,
+            Self::Custom(f) => f(-123.45_f32).chars().count().clamp(4, 24),
+        }
+    }
+}
+
+/// Selects whether a 2D [`Series`] is bound to the left (primary) or right (secondary) Y axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YAxis {
+    /// Left (primary) Y axis (default).
+    #[default]
+    Primary,
+    /// Right (secondary) Y axis.
+    Secondary,
+}
 
 /// Computes the expected byte length (`width * height * 3`) of an RGB8 pixel buffer
 /// without risking `u32` multiplication overflow.
@@ -380,11 +820,12 @@ impl SeriesStyle {
     }
 }
 
-/// A 2D data series with optional sliding-window capacity.
+/// A 2D data series with optional sliding-window capacity and Y-axis assignment.
 ///
 /// Points are stored in a [`VecDeque`] so appending live streaming samples via
 /// [`Series::push_point`] and evicting oldest points when `window_len` is reached runs in O(1)
-/// amortized time.
+/// amortized time. Use [`Series::on_secondary_y_axis`] to bind a series to the right Y axis of a
+/// [`SingleChart`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     /// Legend label for the series (empty labels are omitted from the legend).
@@ -393,10 +834,11 @@ pub struct Series {
     window_len: Option<NonZeroUsize>,
     /// Visual style used to render this series.
     pub style: SeriesStyle,
+    y_axis: YAxis,
 }
 
 impl Series {
-    /// Creates an empty 2D series with no sliding-window cap.
+    /// Creates an empty 2D series on [`YAxis::Primary`] with no sliding-window cap.
     #[must_use]
     pub fn new(label: impl Into<String>, style: SeriesStyle) -> Self {
         Self {
@@ -404,6 +846,7 @@ impl Series {
             points: VecDeque::new(),
             window_len: None,
             style,
+            y_axis: YAxis::Primary,
         }
     }
 
@@ -536,6 +979,30 @@ impl Series {
     pub fn set_points(&mut self, points: impl IntoIterator<Item = impl Into<PointData>>) {
         self.points = points.into_iter().map(Into::into).collect();
         self.trim_window();
+    }
+
+    /// Binds this series to either [`YAxis::Primary`] (left) or [`YAxis::Secondary`] (right).
+    #[must_use]
+    pub fn with_y_axis(mut self, axis: YAxis) -> Self {
+        self.y_axis = axis;
+        self
+    }
+
+    /// Convenience builder binding this series to the secondary (right) Y axis.
+    #[must_use]
+    pub fn on_secondary_y_axis(self) -> Self {
+        self.with_y_axis(YAxis::Secondary)
+    }
+
+    /// Returns which [`YAxis`] (left primary or right secondary) this series uses.
+    #[must_use]
+    pub fn y_axis(&self) -> YAxis {
+        self.y_axis
+    }
+
+    /// Updates the [`YAxis`] assignment of this series in place.
+    pub fn set_y_axis(&mut self, axis: YAxis) {
+        self.y_axis = axis;
     }
 
     /// Drops oldest points from the front whenever `self.points.len()` exceeds `self.window_len`.
@@ -673,6 +1140,15 @@ pub struct SingleChart {
     x_label_area_size: Option<u32>,
     y_label_area_size: Option<u32>,
     legend_position: LegendPosition,
+    x_tick_format: TickFormat,
+    y_tick_format: TickFormat,
+    y2_tick_format: TickFormat,
+    y2_axis_label: Option<String>,
+    log_y2: bool,
+    log_y2_key_points: Option<Vec<f32>>,
+    y2_min: Option<f32>,
+    y2_max: Option<f32>,
+    y2_label_area_size: Option<u32>,
 }
 
 impl Default for SingleChart {
@@ -695,6 +1171,15 @@ impl Default for SingleChart {
             x_label_area_size: None,
             y_label_area_size: None,
             legend_position: LegendPosition::default(),
+            x_tick_format: TickFormat::default(),
+            y_tick_format: TickFormat::default(),
+            y2_tick_format: TickFormat::default(),
+            y2_axis_label: None,
+            log_y2: false,
+            log_y2_key_points: None,
+            y2_min: None,
+            y2_max: None,
+            y2_label_area_size: None,
         }
     }
 }
@@ -933,6 +1418,169 @@ impl SingleChart {
     pub fn legend_position(&self) -> LegendPosition {
         self.legend_position
     }
+
+    /// Sets the [`TickFormat`] used for X-axis ticks and hover tooltips.
+    #[must_use]
+    pub fn with_x_tick_format(mut self, format: TickFormat) -> Self {
+        self.x_tick_format = format;
+        self
+    }
+
+    /// Sets the [`TickFormat`] used for the primary (left) Y-axis ticks and hover tooltips.
+    #[must_use]
+    pub fn with_y_tick_format(mut self, format: TickFormat) -> Self {
+        self.y_tick_format = format;
+        self
+    }
+
+    /// Sets the [`TickFormat`] used for the secondary (right) Y-axis ticks and hover tooltips.
+    #[must_use]
+    pub fn with_y2_tick_format(mut self, format: TickFormat) -> Self {
+        self.y2_tick_format = format;
+        self
+    }
+
+    /// Updates the X-axis [`TickFormat`] in place.
+    pub fn set_x_tick_format(&mut self, format: TickFormat) {
+        self.x_tick_format = format;
+    }
+
+    /// Updates the primary Y-axis [`TickFormat`] in place.
+    pub fn set_y_tick_format(&mut self, format: TickFormat) {
+        self.y_tick_format = format;
+    }
+
+    /// Updates the secondary Y-axis [`TickFormat`] in place.
+    pub fn set_y2_tick_format(&mut self, format: TickFormat) {
+        self.y2_tick_format = format;
+    }
+
+    /// Returns the active [`TickFormat`] for the X axis.
+    #[must_use]
+    pub fn x_tick_format(&self) -> &TickFormat {
+        &self.x_tick_format
+    }
+
+    /// Returns the active [`TickFormat`] for the primary (left) Y axis.
+    #[must_use]
+    pub fn y_tick_format(&self) -> &TickFormat {
+        &self.y_tick_format
+    }
+
+    /// Returns the active [`TickFormat`] for the secondary (right) Y axis.
+    #[must_use]
+    pub fn y2_tick_format(&self) -> &TickFormat {
+        &self.y2_tick_format
+    }
+
+    /// Sets the description label rendered along the secondary (right) Y axis.
+    #[must_use]
+    pub fn y2_label(mut self, label: impl Into<String>) -> Self {
+        self.y2_axis_label = Some(label.into());
+        self
+    }
+
+    /// Updates or clears the secondary (right) Y-axis label in place.
+    pub fn set_y2_label(&mut self, label: Option<String>) {
+        self.y2_axis_label = label;
+    }
+
+    /// Returns the secondary (right) Y-axis description label, if configured.
+    #[must_use]
+    pub fn y2_axis_label(&self) -> Option<&str> {
+        self.y2_axis_label.as_deref()
+    }
+
+    /// Enables or disables logarithmic scaling for the secondary (right) Y axis.
+    #[must_use]
+    pub fn with_log_y2(mut self, enabled: bool) -> Self {
+        self.log_y2 = enabled;
+        self
+    }
+
+    /// Returns whether logarithmic scaling is enabled on the secondary (right) Y axis.
+    #[must_use]
+    pub fn log_y2(&self) -> bool {
+        self.log_y2
+    }
+
+    /// Sets custom tick key points for a logarithmic secondary (right) Y axis.
+    #[must_use]
+    pub fn with_log_y2_keys(mut self, keys: Option<Vec<f32>>) -> Self {
+        self.log_y2_key_points = keys;
+        self
+    }
+
+    /// Returns the custom logarithmic key points for the secondary Y axis, if configured.
+    #[must_use]
+    pub fn log_y2_key_points(&self) -> Option<&[f32]> {
+        self.log_y2_key_points.as_deref()
+    }
+
+    /// Sets a validated manual secondary Y-axis range `[min, max]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidAxisRange`] if bounds are non-finite or `min >= max`,
+    /// or [`CartesiusError::InvalidLogAxisRange`] if `log_y2` is enabled and `min <= 0.0`.
+    pub fn try_with_y2_range(mut self, min: f32, max: f32) -> Result<Self, CartesiusError> {
+        validate_axis_range(min, max, self.log_y2)?;
+        self.y2_min = Some(min);
+        self.y2_max = Some(max);
+        Ok(self)
+    }
+
+    /// Sets an optional lower bound for the secondary (right) Y axis.
+    #[must_use]
+    pub fn with_y2_min(mut self, min: f32) -> Self {
+        self.y2_min = Some(min);
+        self
+    }
+
+    /// Sets an optional upper bound for the secondary (right) Y axis.
+    #[must_use]
+    pub fn with_y2_max(mut self, max: f32) -> Self {
+        self.y2_max = Some(max);
+        self
+    }
+
+    /// Returns the manual lower secondary Y bound, if configured.
+    #[must_use]
+    pub fn y2_min(&self) -> Option<f32> {
+        self.y2_min
+    }
+
+    /// Returns the manual upper secondary Y bound, if configured.
+    #[must_use]
+    pub fn y2_max(&self) -> Option<f32> {
+        self.y2_max
+    }
+
+    /// Overrides the right margin (in pixels) reserved for secondary Y-axis ticks and label.
+    #[must_use]
+    pub fn with_y2_label_area_size(mut self, px: u32) -> Self {
+        self.y2_label_area_size = Some(px);
+        self
+    }
+
+    /// Returns the custom right secondary Y-axis label area size in pixels, if configured.
+    #[must_use]
+    pub fn y2_label_area_size(&self) -> Option<u32> {
+        self.y2_label_area_size
+    }
+
+    /// Returns `true` when this chart binds at least one series to [`YAxis::Secondary`] or
+    /// defines secondary Y-axis options (label, bounds, log scale, margin, or tick format).
+    #[must_use]
+    pub fn has_secondary_y(&self) -> bool {
+        self.series.iter().any(|s| s.y_axis() == YAxis::Secondary)
+            || self.y2_axis_label.is_some()
+            || self.y2_min.is_some()
+            || self.y2_max.is_some()
+            || self.y2_label_area_size.is_some()
+            || self.log_y2
+            || !self.y2_tick_format.is_auto()
+    }
 }
 
 /// Validates a manual `[min, max]` axis range for finiteness, ordering, and positivity on log axes.
@@ -1143,6 +1791,9 @@ pub struct Chart3D {
     pub scale: f64,
     surfaces: Vec<Surface3D>,
     legend_position: LegendPosition,
+    x_tick_format: TickFormat,
+    y_tick_format: TickFormat,
+    z_tick_format: TickFormat,
 }
 
 impl Default for Chart3D {
@@ -1158,6 +1809,9 @@ impl Default for Chart3D {
             scale: 0.7,
             surfaces: Vec::new(),
             legend_position: LegendPosition::default(),
+            x_tick_format: TickFormat::default(),
+            y_tick_format: TickFormat::default(),
+            z_tick_format: TickFormat::default(),
         }
     }
 }
@@ -1255,6 +1909,60 @@ impl Chart3D {
             0.7
         };
         self
+    }
+
+    /// Sets the [`TickFormat`] used for 3D X-axis tick labels.
+    #[must_use]
+    pub fn with_x_tick_format(mut self, format: TickFormat) -> Self {
+        self.x_tick_format = format;
+        self
+    }
+
+    /// Sets the [`TickFormat`] used for 3D Y-axis tick labels.
+    #[must_use]
+    pub fn with_y_tick_format(mut self, format: TickFormat) -> Self {
+        self.y_tick_format = format;
+        self
+    }
+
+    /// Sets the [`TickFormat`] used for 3D Z-axis tick labels.
+    #[must_use]
+    pub fn with_z_tick_format(mut self, format: TickFormat) -> Self {
+        self.z_tick_format = format;
+        self
+    }
+
+    /// Updates the 3D X-axis [`TickFormat`] in place.
+    pub fn set_x_tick_format(&mut self, format: TickFormat) {
+        self.x_tick_format = format;
+    }
+
+    /// Updates the 3D Y-axis [`TickFormat`] in place.
+    pub fn set_y_tick_format(&mut self, format: TickFormat) {
+        self.y_tick_format = format;
+    }
+
+    /// Updates the 3D Z-axis [`TickFormat`] in place.
+    pub fn set_z_tick_format(&mut self, format: TickFormat) {
+        self.z_tick_format = format;
+    }
+
+    /// Returns the active [`TickFormat`] for the 3D X axis.
+    #[must_use]
+    pub fn x_tick_format(&self) -> &TickFormat {
+        &self.x_tick_format
+    }
+
+    /// Returns the active [`TickFormat`] for the 3D Y axis.
+    #[must_use]
+    pub fn y_tick_format(&self) -> &TickFormat {
+        &self.y_tick_format
+    }
+
+    /// Returns the active [`TickFormat`] for the 3D Z axis.
+    #[must_use]
+    pub fn z_tick_format(&self) -> &TickFormat {
+        &self.z_tick_format
     }
 }
 
@@ -1479,5 +2187,88 @@ mod tests {
                 .legend_position(),
             LegendPosition::LowerLeft
         );
+    }
+
+    #[test]
+    fn tick_format_variants_and_zero_normalization_work() {
+        // Negative zero normalization
+        assert_eq!(TickFormat::Auto.format(-0.0), "0");
+        assert_eq!(TickFormat::fixed(2).format(-0.0001), "0.00");
+        assert_eq!(TickFormat::scientific(1).format(-0.0), "0.0e0");
+        assert_eq!(TickFormat::percent(1).format(-0.00001), "0.0%");
+
+        // Fixed, scientific, unit, percent, SI
+        assert_eq!(TickFormat::fixed(2).format(3.5), "3.50");
+        assert_eq!(TickFormat::scientific(2).format(0.00125), "1.25e-3");
+        assert_eq!(TickFormat::unit(" °C").format(21.5), "21.5 °C");
+        assert_eq!(TickFormat::unit_fixed(2, " mm").format(4.2), "4.20 mm");
+        assert_eq!(TickFormat::percent(1).format(0.125), "12.5%");
+        assert_eq!(TickFormat::si(1, "Hz").format(2400.0), "2.4 kHz");
+        assert_eq!(TickFormat::si(2, "F").format(0.000_004_7), "4.70 µF");
+        assert_eq!(TickFormat::si(1, "V").format(0.0), "0.0 V");
+
+        // Time formats (elapsed & 64-bit UTC Unix offset including leap day)
+        assert_eq!(TickFormat::minutes_seconds().format(125.0), "02:05");
+        assert_eq!(TickFormat::minutes_seconds().format(-5.0), "-00:05");
+        assert_eq!(TickFormat::hours_minutes_seconds().format(3661.0), "01:01:01");
+        // 2024-02-29T12:34:56Z = 1_709_210_096 s (leap year)
+        let utc = TickFormat::unix_offset(1_709_210_000, true);
+        assert_eq!(utc.format(96.0), "2024-02-29 12:34:56");
+        let utc_time_only = TickFormat::unix_offset(1_709_210_000, false);
+        assert_eq!(utc_time_only.format(96.0), "12:34:56");
+
+        // Error-bar deltas for Time / Custom stay in seconds / adaptive numbers
+        assert_eq!(utc.format_delta(2.5), "2.5 s");
+        let custom = TickFormat::custom(|v| format!("[{v:.0}]"));
+        assert_eq!(custom.format(7.2), "[7]");
+        assert_eq!(custom.format_delta(0.25), "0.25");
+
+        // Clone / Debug / PartialEq support on TickFormat::Custom
+        let cloned = custom.clone();
+        assert_eq!(custom, cloned);
+        assert!(format!("{custom:?}").contains("Custom"));
+    }
+
+    #[test]
+    fn secondary_y_and_3d_tick_format_builders_behave_consistently() {
+        let s_primary = Series::new("P", SeriesStyle::Line { width: 2, color: None });
+        assert_eq!(s_primary.y_axis(), YAxis::Primary);
+
+        let s_sec = Series::new("S", SeriesStyle::Line { width: 2, color: None }).on_secondary_y_axis();
+        assert_eq!(s_sec.y_axis(), YAxis::Secondary);
+
+        let plain = SingleChart::new("Plain");
+        assert!(!plain.has_secondary_y());
+
+        let dual = SingleChart::new("Dual")
+            .add_series(s_sec)
+            .y2_label("Phase")
+            .with_log_y2(false)
+            .try_with_y2_range(-180.0, 180.0)
+            .expect("valid y2 range")
+            .with_y2_tick_format(TickFormat::unit_fixed(0, "°"))
+            .with_y2_label_area_size(72);
+
+        assert!(dual.has_secondary_y());
+        assert_eq!(dual.y2_axis_label(), Some("Phase"));
+        assert_eq!(dual.y2_min(), Some(-180.0));
+        assert_eq!(dual.y2_max(), Some(180.0));
+        assert_eq!(dual.y2_label_area_size(), Some(72));
+        assert_eq!(dual.y2_tick_format().format(-90.0), "-90°");
+
+        assert!(
+            SingleChart::new("LogY2")
+                .with_log_y2(true)
+                .try_with_y2_range(-1.0, 10.0)
+                .is_err()
+        );
+
+        let c3 = Chart3D::new("3D")
+            .with_x_tick_format(TickFormat::unit(" mm"))
+            .with_y_tick_format(TickFormat::fixed(2))
+            .with_z_tick_format(TickFormat::scientific(1));
+        assert_eq!(c3.x_tick_format().format(5.0), "5 mm");
+        assert_eq!(c3.y_tick_format().format(1.5), "1.50");
+        assert_eq!(c3.z_tick_format().format(1000.0), "1.0e3");
     }
 }

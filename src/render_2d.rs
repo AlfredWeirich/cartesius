@@ -312,13 +312,27 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
                     if !single_chart.y_tick_format().is_auto() {
                         mesh.y_label_formatter(&y_fmt_fn);
                     }
+                    if let Some(n) = single_chart.x_labels() {
+                        mesh.x_labels(n);
+                    }
+                    if let Some(n) = single_chart.y_labels() {
+                        mesh.y_labels(n);
+                    }
+                    if single_chart.grid() {
+                        mesh.bold_line_style(theme.grid_rgba());
+                        if single_chart.minor_grid() {
+                            mesh.light_line_style(theme.grid_rgba());
+                        } else {
+                            mesh.light_line_style(TRANSPARENT);
+                        }
+                    } else {
+                        mesh.disable_mesh();
+                    }
 
                     if let Err(err) = mesh
                         .axis_style(fg)
                         .label_style(("sans-serif", 12).into_font().color(&fg))
                         .axis_desc_style(("sans-serif", 15).into_font().color(&fg))
-                        .bold_line_style(theme.grid_rgba())
-                        .light_line_style(theme.grid_rgba())
                         .draw()
                     {
                         tracing::warn!(?err, "failed to draw 2D chart mesh");
@@ -1377,5 +1391,66 @@ mod tests {
                 "expected uniform flush-left X alignment across right Y2 ticks, got {right_tick_xs:?}"
             );
         }
+    }
+
+    #[test]
+    fn grid_and_label_count_options_reduce_rendered_svg_grid_lines() {
+        let make_chart = || {
+            let s = Series::new(
+                "Signal",
+                SeriesStyle::Line {
+                    width: 2,
+                    color: Some([30, 136, 229]),
+                },
+            )
+            .with_points([(0.0, 0.0), (10.0, 100.0)]);
+            SingleChart::new("Grid Test").add_series(s)
+        };
+
+        let render_svg = |chart: &SingleChart| -> String {
+            let mut svg = String::new();
+            {
+                let root = SVGBackend::with_string(&mut svg, (640, 400)).into_drawing_area();
+                draw_single_chart_with_options(
+                    chart,
+                    View2DTransform::default(),
+                    &root,
+                    &ChartTheme::light(),
+                    true,
+                );
+                root.present().expect("present grid svg");
+            }
+            svg
+        };
+
+        let default_svg = render_svg(&make_chart());
+        let major_only_svg = render_svg(&make_chart().with_minor_grid(false));
+        let coarse_svg = render_svg(
+            &make_chart()
+                .with_minor_grid(false)
+                .with_x_labels(4)
+                .with_y_labels(4),
+        );
+        let no_grid_svg = render_svg(&make_chart().with_grid(false));
+
+        let count_lines = |s: &str| s.matches("<line ").count();
+        assert!(
+            count_lines(&major_only_svg) < count_lines(&default_svg),
+            "expected disabling minor grid to draw fewer <line> elements ({} vs {})",
+            count_lines(&major_only_svg),
+            count_lines(&default_svg)
+        );
+        assert!(
+            count_lines(&coarse_svg) < count_lines(&major_only_svg),
+            "expected fewer x/y labels to draw fewer <line> elements ({} vs {})",
+            count_lines(&coarse_svg),
+            count_lines(&major_only_svg)
+        );
+        assert!(
+            count_lines(&no_grid_svg) < count_lines(&coarse_svg),
+            "expected disabling grid entirely to draw fewer <line> elements ({} vs {})",
+            count_lines(&no_grid_svg),
+            count_lines(&coarse_svg)
+        );
     }
 }

@@ -483,10 +483,18 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
     let has_custom_fmt = matches!(chart.x_tick_format(), TickFormat::Custom(_))
         || matches!(chart.y_tick_format(), TickFormat::Custom(_))
         || matches!(chart.y2_tick_format(), TickFormat::Custom(_));
+    let x_labels_json = match chart.x_labels() {
+        Some(n) => n.to_string(),
+        None => "null".to_owned(),
+    };
+    let y_labels_json = match chart.y_labels() {
+        Some(n) => n.to_string(),
+        None => "null".to_owned(),
+    };
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","y2l":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"y2r":{y2_json},"logX":{},"logY":{},"logY2":{},"crosshair":{},"legendPos":"{legend_pos}","hasCustomFmt":{has_custom_fmt},"group":{group_json},"xf":"#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","y2l":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"y2r":{y2_json},"logX":{},"logY":{},"logY2":{},"crosshair":{},"grid":{},"xLabels":{x_labels_json},"yLabels":{y_labels_json},"legendPos":"{legend_pos}","hasCustomFmt":{has_custom_fmt},"group":{group_json},"xf":"#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_axis_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_axis_label.as_deref().unwrap_or("")),
@@ -499,6 +507,7 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
         chart.log_y(),
         chart.log_y2(),
         chart.crosshair(),
+        chart.grid(),
     );
     append_tick_format_json(out, chart.x_tick_format());
     out.push_str(r#","yf":"#);
@@ -1092,8 +1101,8 @@ const JS_RUNTIME: &str = r#"
       const [x0, y0, pw, ph] = m.rect;
       const x1 = x0 + pw, y1 = y0 + ph;
       const xr = visXr(), yr = visYr(), y2r = visY2r();
-      const xTicks = computeTicks(xr, m.logX, 7);
-      const yTicks = computeTicks(yr, m.logY, 6);
+      const xTicks = computeTicks(xr, m.logX, m.xLabels ?? 7);
+      const yTicks = computeTicks(yr, m.logY, m.yLabels ?? 6);
 
       let parts = [`<svg viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet" xmlns="${SVG_NS}">`];
       parts.push(`<defs><clipPath id="clip2d-${idx}"><rect x="${x0}" y="${y0}" width="${pw}" height="${ph}"/></clipPath></defs>`);
@@ -1130,7 +1139,7 @@ const JS_RUNTIME: &str = r#"
           parts.push(`<text x="${x1 + 7}" y="${(sy + 3.5).toFixed(2)}" text-anchor="start" fill="${THEME.fg}" font-size="11">${escXml(fmtTick(ty2, m.y2f))}</text>`);
         }
       }
-      if (gridD) parts.push(`<path d="${gridD}" stroke="${THEME.grid}" stroke-width="1" fill="none"/>`);
+      if (m.grid !== false && gridD) parts.push(`<path d="${gridD}" stroke="${THEME.grid}" stroke-width="1" fill="none"/>`);
       parts.push(`<rect x="${x0}" y="${y0}" width="${pw}" height="${ph}" fill="none" stroke="${THEME.fg}" stroke-width="1"/>`);
 
       if (m.xl) {

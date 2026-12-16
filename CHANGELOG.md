@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to `cartesius` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.4] - 2026-12-16
+
+### Added
+- Additive, 100% backwards-compatible 2D and 3D grid and tick-density controls on `SingleChart` and `Chart3D`:
+  - `with_grid(bool)` / `grid()` (default `true`) to enable or disable background grid lines while keeping axes and tick labels visible.
+  - `with_minor_grid(bool)` / `minor_grid()` (default `true`) to toggle intermediate (light) grid lines independently of major grid lines.
+  - `with_x_labels(usize)` / `x_labels()`, `with_y_labels(usize)` / `y_labels()`, and (for `Chart3D`) `with_z_labels(usize)` / `z_labels()` (default `None`) to control target axis tick label and major grid-line counts.
+- `SingleChart` grid visibility and X/Y tick label counts are also respected in interactive HTML/SVG browser exports (`to_html`, `save_html`, `show_in_browser`).
+
+### Fixed
+- Removed doc-comment attributes (`///`) on crate-root `pub use` re-exports in `src/lib.rs` so `rustdoc` / docs.rs no longer prepends or triplicates module-summary text on re-exported types (such as `Series` and `SessionHandle`).
+
+## [0.3.3] - 2026-12-15
+
+### Added
+- Secondary right Y-axis support (`YAxis::Secondary`, `Series::on_secondary_y_axis()`, `y2_label`, `with_log_y2`, `try_with_y2_range`, `with_y2_label_area_size`, and `with_y2_tick_format`).
+- Custom 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) tick & tooltip formatters (`TickFormat`, `TimeFormat`).
+- Bar charts (`SeriesStyle::Bars`) and automatic histogram binning (`Series::histogram`).
+- Manual grid layout (`MultiChart::with_columns`, `MultiChart::with_grid`) and per-chart legend positioning (`LegendPosition`).
+- Colormapped 3D height-field surfaces (`Surface3D`, `ColorMap`).
+- Direct headless export to SVG, PNG, static GIF, and turntable-animated GIF (`MultiChart::export`, `ExportFormat`).
+
+## [0.3.2] - 2026-12-14
+
+### Added
+- Non-blocking interactive HTML5/SVG browser export (`MultiChart::to_html`, `save_html`, `show_in_browser`).
+- Non-modal multi-window native `iced` plot session (`run_session`, `SessionHandle`, `SessionWindowId`, `SessionClosedError`).
+
+## [0.3.1] - 2026-12-13
+
+### Added
+- Vertical error bars (`PointData::with_y_err`) with viewport clipping, log-safe auto-scaling, and `y ± err` hover tooltips.
+- Rotated −90° 2D Y-axis labels and configurable axis label area sizes (`with_x_label_area_size`, `with_y_label_area_size`).

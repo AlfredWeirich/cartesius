@@ -318,10 +318,25 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     let mut axis_conf = chart_ctx.configure_axes();
     axis_conf
         .axis_panel_style(theme.grid_rgba())
-        .bold_grid_style(theme.grid_rgba())
-        .light_grid_style(theme.grid_rgba())
-        .label_style(("sans-serif", 12).into_font().color(&fg))
-        .max_light_lines(3);
+        .label_style(("sans-serif", 12).into_font().color(&fg));
+
+    if chart.grid() {
+        axis_conf.bold_grid_style(theme.grid_rgba());
+        if chart.minor_grid() {
+            axis_conf
+                .light_grid_style(theme.grid_rgba())
+                .max_light_lines(3);
+        } else {
+            axis_conf
+                .light_grid_style(TRANSPARENT)
+                .max_light_lines(0);
+        }
+    } else {
+        axis_conf
+            .bold_grid_style(TRANSPARENT)
+            .light_grid_style(TRANSPARENT)
+            .max_light_lines(0);
+    }
 
     if !chart.x_tick_format().is_auto() {
         axis_conf.x_formatter(&x_fmt_fn);
@@ -333,17 +348,23 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         axis_conf.z_formatter(&z_fmt_fn);
     }
 
-    if chart.x_label.is_some() {
+    if let Some(n) = chart.x_labels() {
+        axis_conf.x_labels(n);
+    } else if chart.x_label.is_some() {
         axis_conf.x_labels(3);
     } else if !chart.x_tick_format().is_auto() {
         axis_conf.x_labels(4);
     }
-    if chart.y_label.is_some() {
+    if let Some(n) = chart.y_labels() {
+        axis_conf.y_labels(n);
+    } else if chart.y_label.is_some() {
         axis_conf.y_labels(3);
     } else if !chart.y_tick_format().is_auto() {
         axis_conf.y_labels(4);
     }
-    if chart.z_label.is_some() {
+    if let Some(n) = chart.z_labels() {
+        axis_conf.z_labels(n);
+    } else if chart.z_label.is_some() {
         axis_conf.z_labels(3);
     } else if !chart.z_tick_format().is_auto() {
         axis_conf.z_labels(4);
@@ -855,5 +876,64 @@ mod tests {
         assert!(svg.contains("mm"), "expected formatted 3D X unit ticks in SVG");
         assert!(svg.contains("cm"), "expected formatted 3D Y unit ticks in SVG");
         assert!(svg.contains(" K"), "expected formatted 3D Z unit ticks in SVG");
+    }
+
+    #[test]
+    fn chart3d_grid_and_label_count_options_reduce_rendered_svg_grid_lines() {
+        use crate::model::Series3D;
+
+        let make_chart = || {
+            let s = Series3D::new(
+                "Pts",
+                SeriesStyle::Scatter {
+                    radius: 3,
+                    filled: true,
+                    color: Some([30, 136, 229]),
+                },
+            )
+            .with_points([(0.0, 0.0, 0.0), (10.0, 10.0, 10.0)]);
+            Chart3D::new("3D Grid Test").add_series(s)
+        };
+
+        let cam = Camera3DView {
+            pitch: 0.5,
+            yaw: 0.5,
+            base_scale: 0.7,
+            zoom: 1.0,
+            pan: (0.0, 0.0, 0.0),
+        };
+        let render_svg = |chart: &Chart3D| -> String {
+            let mut svg = String::new();
+            {
+                let root = SVGBackend::with_string(&mut svg, (480, 360)).into_drawing_area();
+                draw_single_chart_3d(chart, cam, &root, &ChartTheme::light());
+                root.present().expect("present 3d grid svg");
+            }
+            svg
+        };
+
+        let default_svg = render_svg(&make_chart());
+        let major_only_svg = render_svg(&make_chart().with_minor_grid(false));
+        let no_grid_svg = render_svg(
+            &make_chart()
+                .with_grid(false)
+                .with_x_labels(3)
+                .with_y_labels(3)
+                .with_z_labels(3),
+        );
+
+        let count_lines = |s: &str| s.matches("<line ").count() + s.matches("<polyline ").count();
+        assert!(
+            count_lines(&major_only_svg) < count_lines(&default_svg),
+            "expected disabling 3D minor grid to draw fewer grid lines ({} vs {})",
+            count_lines(&major_only_svg),
+            count_lines(&default_svg)
+        );
+        assert!(
+            count_lines(&no_grid_svg) < count_lines(&major_only_svg),
+            "expected disabling 3D grid entirely to draw fewer grid lines ({} vs {})",
+            count_lines(&no_grid_svg),
+            count_lines(&major_only_svg)
+        );
     }
 }

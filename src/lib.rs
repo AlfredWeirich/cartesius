@@ -260,26 +260,26 @@ mod theme;
 
 // --- Public API re-exports --------------------------------------------------
 
-/// Typed error enum for invalid bounds, image dimensions, or out-of-range tile/series indices.
+// Typed error enum for invalid bounds, image dimensions, or out-of-range tile/series indices.
 pub use error::CartesiusError;
 
-/// Output file format for [`MultiChart::export`].
+// Output file format for `MultiChart::export`.
 pub use export::ExportFormat;
 
-/// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8 image data types.
+// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8 image data types.
 pub use model::{
     Chart3D, ColorMap, GridItem, LegendPosition, Point3D, PointData, RawImage, Series, Series3D,
     SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis, expected_rgb_len,
 };
 
-/// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.
+// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.
 pub use multi_chart::MultiChart;
 
-/// Standalone `iced` window launcher for displaying a static (yet mouse-interactive) [`MultiChart`].
+// Standalone `iced` window launcher for displaying a static (yet mouse-interactive) `MultiChart`.
 pub use runner::run_static;
 
-/// Non-modal multi-window `iced` session runner, worker handle, window ID, and closed-session error.
+// Non-modal multi-window `iced` session runner, worker handle, window ID, and closed-session error.
 pub use session::{SessionClosedError, SessionHandle, SessionWindowId, run_session};
 
-/// Color palette configuration for backgrounds, axes, gridlines, and legends.
+// Color palette configuration for backgrounds, axes, gridlines, and legends.
 pub use theme::ChartTheme;

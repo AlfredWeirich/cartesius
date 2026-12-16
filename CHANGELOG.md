@@ -5,6 +5,13 @@ All notable changes to `cartesius` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-16
+
+### Added
+- Fine-grained minor grid-line count controls on `SingleChart` and `Chart3D`:
+  - `SingleChart::with_x_minor_lines(usize)` / `x_minor_lines()`, `SingleChart::with_y_minor_lines(usize)` / `y_minor_lines()`, and `SingleChart::with_minor_lines(usize)` to cap the maximum number of intermediate minor grid lines between consecutive major ticks.
+  - `Chart3D::with_minor_lines(usize)` / `minor_lines()` to override the maximum number of intermediate 3D minor grid lines per major interval (defaults to `3`).
+
 ## [0.3.4] - 2026-12-16
 
 ### Added

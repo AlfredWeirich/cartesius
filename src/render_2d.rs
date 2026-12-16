@@ -322,8 +322,15 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
                         mesh.bold_line_style(theme.grid_rgba());
                         if single_chart.minor_grid() {
                             mesh.light_line_style(theme.grid_rgba());
+                            if let Some(n) = single_chart.x_minor_lines() {
+                                mesh.x_max_light_lines(n);
+                            }
+                            if let Some(n) = single_chart.y_minor_lines() {
+                                mesh.y_max_light_lines(n);
+                            }
                         } else {
                             mesh.light_line_style(TRANSPARENT);
+                            mesh.max_light_lines(0);
                         }
                     } else {
                         mesh.disable_mesh();
@@ -1424,6 +1431,7 @@ mod tests {
         };
 
         let default_svg = render_svg(&make_chart());
+        let one_minor_svg = render_svg(&make_chart().with_minor_lines(1));
         let major_only_svg = render_svg(&make_chart().with_minor_grid(false));
         let coarse_svg = render_svg(
             &make_chart()
@@ -1435,10 +1443,16 @@ mod tests {
 
         let count_lines = |s: &str| s.matches("<line ").count();
         assert!(
-            count_lines(&major_only_svg) < count_lines(&default_svg),
-            "expected disabling minor grid to draw fewer <line> elements ({} vs {})",
-            count_lines(&major_only_svg),
+            count_lines(&one_minor_svg) < count_lines(&default_svg),
+            "expected limiting minor lines to 1 to draw fewer <line> elements ({} vs {})",
+            count_lines(&one_minor_svg),
             count_lines(&default_svg)
+        );
+        assert!(
+            count_lines(&major_only_svg) < count_lines(&one_minor_svg),
+            "expected disabling minor grid to draw fewer <line> elements than 1 minor line ({} vs {})",
+            count_lines(&major_only_svg),
+            count_lines(&one_minor_svg)
         );
         assert!(
             count_lines(&coarse_svg) < count_lines(&major_only_svg),

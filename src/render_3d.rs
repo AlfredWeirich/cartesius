@@ -325,7 +325,7 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         if chart.minor_grid() {
             axis_conf
                 .light_grid_style(theme.grid_rgba())
-                .max_light_lines(3);
+                .max_light_lines(chart.minor_lines().unwrap_or(3));
         } else {
             axis_conf
                 .light_grid_style(TRANSPARENT)
@@ -913,6 +913,7 @@ mod tests {
         };
 
         let default_svg = render_svg(&make_chart());
+        let one_minor_svg = render_svg(&make_chart().with_minor_lines(1));
         let major_only_svg = render_svg(&make_chart().with_minor_grid(false));
         let no_grid_svg = render_svg(
             &make_chart()
@@ -924,10 +925,16 @@ mod tests {
 
         let count_lines = |s: &str| s.matches("<line ").count() + s.matches("<polyline ").count();
         assert!(
-            count_lines(&major_only_svg) < count_lines(&default_svg),
-            "expected disabling 3D minor grid to draw fewer grid lines ({} vs {})",
-            count_lines(&major_only_svg),
+            count_lines(&one_minor_svg) < count_lines(&default_svg),
+            "expected limiting 3D minor lines to 1 to draw fewer grid lines ({} vs {})",
+            count_lines(&one_minor_svg),
             count_lines(&default_svg)
+        );
+        assert!(
+            count_lines(&major_only_svg) < count_lines(&one_minor_svg),
+            "expected disabling 3D minor grid to draw fewer grid lines than 1 minor line ({} vs {})",
+            count_lines(&major_only_svg),
+            count_lines(&one_minor_svg)
         );
         assert!(
             count_lines(&no_grid_svg) < count_lines(&major_only_svg),

@@ -1153,6 +1153,8 @@ pub struct SingleChart {
     minor_grid: bool,
     x_labels: Option<usize>,
     y_labels: Option<usize>,
+    x_minor_lines: Option<usize>,
+    y_minor_lines: Option<usize>,
 }
 
 impl Default for SingleChart {
@@ -1188,6 +1190,8 @@ impl Default for SingleChart {
             minor_grid: true,
             x_labels: None,
             y_labels: None,
+            x_minor_lines: None,
+            y_minor_lines: None,
         }
     }
 }
@@ -1639,6 +1643,47 @@ impl SingleChart {
         self.y_labels
     }
 
+    /// Sets the maximum number of minor (light) grid lines between two consecutive major X ticks.
+    ///
+    /// For example, `1` draws a single midpoint line between adjacent major X ticks, while `0`
+    /// disables minor X lines. Only takes effect when both `grid` and `minor_grid` are enabled.
+    #[must_use]
+    pub fn with_x_minor_lines(mut self, max_lines: usize) -> Self {
+        self.x_minor_lines = Some(max_lines);
+        self
+    }
+
+    /// Returns the configured maximum number of minor X grid lines per major interval, if set.
+    #[must_use]
+    pub fn x_minor_lines(&self) -> Option<usize> {
+        self.x_minor_lines
+    }
+
+    /// Sets the maximum number of minor (light) grid lines between two consecutive major Y ticks.
+    ///
+    /// For example, `1` draws a single midpoint line between adjacent major Y ticks, while `0`
+    /// disables minor Y lines. Only takes effect when both `grid` and `minor_grid` are enabled.
+    #[must_use]
+    pub fn with_y_minor_lines(mut self, max_lines: usize) -> Self {
+        self.y_minor_lines = Some(max_lines);
+        self
+    }
+
+    /// Returns the configured maximum number of minor Y grid lines per major interval, if set.
+    #[must_use]
+    pub fn y_minor_lines(&self) -> Option<usize> {
+        self.y_minor_lines
+    }
+
+    /// Convenience builder setting the maximum number of minor (light) grid lines per major
+    /// interval for both the X and Y axes.
+    #[must_use]
+    pub fn with_minor_lines(mut self, max_lines: usize) -> Self {
+        self.x_minor_lines = Some(max_lines);
+        self.y_minor_lines = Some(max_lines);
+        self
+    }
+
     /// Returns `true` when this chart binds at least one series to [`YAxis::Secondary`] or
     /// defines secondary Y-axis options (label, bounds, log scale, margin, or tick format).
     #[must_use]
@@ -1869,6 +1914,7 @@ pub struct Chart3D {
     x_labels: Option<usize>,
     y_labels: Option<usize>,
     z_labels: Option<usize>,
+    minor_lines: Option<usize>,
 }
 
 impl Default for Chart3D {
@@ -1892,6 +1938,7 @@ impl Default for Chart3D {
             x_labels: None,
             y_labels: None,
             z_labels: None,
+            minor_lines: None,
         }
     }
 }
@@ -2119,6 +2166,22 @@ impl Chart3D {
     #[must_use]
     pub fn z_labels(&self) -> Option<usize> {
         self.z_labels
+    }
+
+    /// Sets the maximum number of minor (light) 3D grid lines between consecutive major ticks
+    /// across all three axes.
+    ///
+    /// When unset (`None`), defaults to `3` when `grid` and `minor_grid` are enabled.
+    #[must_use]
+    pub fn with_minor_lines(mut self, max_lines: usize) -> Self {
+        self.minor_lines = Some(max_lines);
+        self
+    }
+
+    /// Returns the configured maximum number of minor 3D grid lines per major interval, if set.
+    #[must_use]
+    pub fn minor_lines(&self) -> Option<usize> {
+        self.minor_lines
     }
 }
 
@@ -2435,16 +2498,26 @@ mod tests {
         assert!(default_chart.minor_grid());
         assert_eq!(default_chart.x_labels(), None);
         assert_eq!(default_chart.y_labels(), None);
+        assert_eq!(default_chart.x_minor_lines(), None);
+        assert_eq!(default_chart.y_minor_lines(), None);
 
         let custom_chart = SingleChart::new("Custom")
             .with_grid(false)
             .with_minor_grid(false)
             .with_x_labels(5)
-            .with_y_labels(4);
+            .with_y_labels(4)
+            .with_x_minor_lines(2)
+            .with_y_minor_lines(1);
         assert!(!custom_chart.grid());
         assert!(!custom_chart.minor_grid());
         assert_eq!(custom_chart.x_labels(), Some(5));
         assert_eq!(custom_chart.y_labels(), Some(4));
+        assert_eq!(custom_chart.x_minor_lines(), Some(2));
+        assert_eq!(custom_chart.y_minor_lines(), Some(1));
+
+        let both_minor = SingleChart::new("Both").with_minor_lines(3);
+        assert_eq!(both_minor.x_minor_lines(), Some(3));
+        assert_eq!(both_minor.y_minor_lines(), Some(3));
 
         let default_3d = Chart3D::new("Default 3D");
         assert!(default_3d.grid());
@@ -2452,17 +2525,20 @@ mod tests {
         assert_eq!(default_3d.x_labels(), None);
         assert_eq!(default_3d.y_labels(), None);
         assert_eq!(default_3d.z_labels(), None);
+        assert_eq!(default_3d.minor_lines(), None);
 
         let custom_3d = Chart3D::new("Custom 3D")
             .with_grid(false)
             .with_minor_grid(false)
             .with_x_labels(4)
             .with_y_labels(5)
-            .with_z_labels(3);
+            .with_z_labels(3)
+            .with_minor_lines(1);
         assert!(!custom_3d.grid());
         assert!(!custom_3d.minor_grid());
         assert_eq!(custom_3d.x_labels(), Some(4));
         assert_eq!(custom_3d.y_labels(), Some(5));
         assert_eq!(custom_3d.z_labels(), Some(3));
+        assert_eq!(custom_3d.minor_lines(), Some(1));
     }
 }

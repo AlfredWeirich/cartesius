@@ -268,8 +268,9 @@ pub use export::ExportFormat;
 
 // Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8 image data types.
 pub use model::{
-    Chart3D, ColorMap, GridItem, LegendPosition, Point3D, PointData, RawImage, Series, Series3D,
-    SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis, expected_rgb_len,
+    Chart3D, ColorMap, GridConfig, GridItem, LegendPosition, Point3D, PointData, RawImage, Series,
+    Series3D, SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis,
+    expected_rgb_len,
 };
 
 // Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.

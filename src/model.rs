@@ -1111,6 +1111,88 @@ impl Series3D {
     }
 }
 
+/// Reusable grid and tick-density configuration shared by [`SingleChart`] and [`Chart3D`].
+///
+/// Build a shared preset once via [`GridConfig::default`] (or [`GridConfig::new`]) and fluent
+/// `with_*` builders, then apply it to any 2D or 3D chart with [`SingleChart::with_grid_config`]
+/// or [`Chart3D::with_grid_config`].
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::{Chart3D, GridConfig, SingleChart};
+///
+/// let cfg = GridConfig::default()
+///     .with_minor_grid(false)
+///     .with_x_labels(5)
+///     .with_y_labels(6);
+///
+/// let c2 = SingleChart::new("CPU").with_grid_config(cfg);
+/// let c3 = Chart3D::new("Thermal").with_grid_config(cfg).with_z_labels(4);
+/// assert_eq!(c2.grid_config(), cfg);
+/// assert_eq!(c3.grid_config(), cfg);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridConfig {
+    /// Whether background grid lines (major and minor) are drawn (default `true`).
+    pub enabled: bool,
+    /// Whether intermediate (light) minor grid lines are drawn (default `true`).
+    pub minor_grid: bool,
+    /// Optional target maximum number of X-axis tick labels.
+    pub x_labels: Option<usize>,
+    /// Optional target maximum number of Y-axis tick labels.
+    pub y_labels: Option<usize>,
+}
+
+impl Default for GridConfig {
+    /// Returns [`GridConfig::new`] (major and minor grid enabled, backend default tick counts).
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GridConfig {
+    /// Creates a default `GridConfig` with background grid and minor grid lines enabled and
+    /// backend-default tick counts.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            minor_grid: true,
+            x_labels: None,
+            y_labels: None,
+        }
+    }
+
+    /// Enables or disables background grid lines (both major and minor).
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Enables or disables minor (light) intermediate grid lines between major ticks.
+    #[must_use]
+    pub const fn with_minor_grid(mut self, enabled: bool) -> Self {
+        self.minor_grid = enabled;
+        self
+    }
+
+    /// Sets the target maximum number of X-axis tick labels.
+    #[must_use]
+    pub const fn with_x_labels(mut self, count: usize) -> Self {
+        self.x_labels = Some(count);
+        self
+    }
+
+    /// Sets the target maximum number of Y-axis tick labels.
+    #[must_use]
+    pub const fn with_y_labels(mut self, count: usize) -> Self {
+        self.y_labels = Some(count);
+        self
+    }
+}
+
 /// Configuration and data for an interactive 2D Cartesian chart tile.
 ///
 /// Supports linear and logarithmic X/Y axes, manual or error-bar-aware auto-scaled bounds,
@@ -1149,10 +1231,7 @@ pub struct SingleChart {
     y2_min: Option<f32>,
     y2_max: Option<f32>,
     y2_label_area_size: Option<u32>,
-    grid: bool,
-    minor_grid: bool,
-    x_labels: Option<usize>,
-    y_labels: Option<usize>,
+    grid: GridConfig,
     x_minor_lines: Option<usize>,
     y_minor_lines: Option<usize>,
 }
@@ -1186,10 +1265,7 @@ impl Default for SingleChart {
             y2_min: None,
             y2_max: None,
             y2_label_area_size: None,
-            grid: true,
-            minor_grid: true,
-            x_labels: None,
-            y_labels: None,
+            grid: GridConfig::default(),
             x_minor_lines: None,
             y_minor_lines: None,
         }
@@ -1581,19 +1657,33 @@ impl SingleChart {
         self.y2_label_area_size
     }
 
+    /// Applies a reusable [`GridConfig`] (grid visibility, minor grid toggle, and X/Y tick label
+    /// counts) to this 2D chart.
+    #[must_use]
+    pub fn with_grid_config(mut self, config: GridConfig) -> Self {
+        self.grid = config;
+        self
+    }
+
+    /// Returns the active [`GridConfig`] for this 2D chart.
+    #[must_use]
+    pub fn grid_config(&self) -> GridConfig {
+        self.grid
+    }
+
     /// Enables or disables background grid lines (both major and minor) for this 2D chart.
     ///
     /// Defaults to `true`. Axis lines and tick labels remain visible when the grid is disabled.
     #[must_use]
     pub fn with_grid(mut self, enabled: bool) -> Self {
-        self.grid = enabled;
+        self.grid.enabled = enabled;
         self
     }
 
     /// Returns whether background grid lines are enabled (default `true`).
     #[must_use]
     pub fn grid(&self) -> bool {
-        self.grid
+        self.grid.enabled
     }
 
     /// Enables or disables minor (light) intermediate grid lines between major ticks.
@@ -1602,14 +1692,14 @@ impl SingleChart {
     /// to draw only major grid lines aligned with the primary tick labels.
     #[must_use]
     pub fn with_minor_grid(mut self, enabled: bool) -> Self {
-        self.minor_grid = enabled;
+        self.grid.minor_grid = enabled;
         self
     }
 
     /// Returns whether minor (light) grid lines are enabled (default `true`).
     #[must_use]
     pub fn minor_grid(&self) -> bool {
-        self.minor_grid
+        self.grid.minor_grid
     }
 
     /// Sets the target maximum number of X-axis tick labels (and corresponding major grid lines).
@@ -1617,14 +1707,14 @@ impl SingleChart {
     /// When unset (`None`), the backend default tick density is used.
     #[must_use]
     pub fn with_x_labels(mut self, count: usize) -> Self {
-        self.x_labels = Some(count);
+        self.grid.x_labels = Some(count);
         self
     }
 
     /// Returns the configured maximum number of X-axis tick labels, if overridden.
     #[must_use]
     pub fn x_labels(&self) -> Option<usize> {
-        self.x_labels
+        self.grid.x_labels
     }
 
     /// Sets the target maximum number of primary Y-axis tick labels (and corresponding major grid
@@ -1633,14 +1723,14 @@ impl SingleChart {
     /// When unset (`None`), the backend default tick density is used.
     #[must_use]
     pub fn with_y_labels(mut self, count: usize) -> Self {
-        self.y_labels = Some(count);
+        self.grid.y_labels = Some(count);
         self
     }
 
     /// Returns the configured maximum number of primary Y-axis tick labels, if overridden.
     #[must_use]
     pub fn y_labels(&self) -> Option<usize> {
-        self.y_labels
+        self.grid.y_labels
     }
 
     /// Sets the maximum number of minor (light) grid lines between two consecutive major X ticks.
@@ -1909,10 +1999,7 @@ pub struct Chart3D {
     x_tick_format: TickFormat,
     y_tick_format: TickFormat,
     z_tick_format: TickFormat,
-    grid: bool,
-    minor_grid: bool,
-    x_labels: Option<usize>,
-    y_labels: Option<usize>,
+    grid: GridConfig,
     z_labels: Option<usize>,
     minor_lines: Option<usize>,
 }
@@ -1933,10 +2020,7 @@ impl Default for Chart3D {
             x_tick_format: TickFormat::default(),
             y_tick_format: TickFormat::default(),
             z_tick_format: TickFormat::default(),
-            grid: true,
-            minor_grid: true,
-            x_labels: None,
-            y_labels: None,
+            grid: GridConfig::default(),
             z_labels: None,
             minor_lines: None,
         }
@@ -2092,19 +2176,33 @@ impl Chart3D {
         &self.z_tick_format
     }
 
+    /// Applies a reusable [`GridConfig`] (grid visibility, minor grid toggle, and X/Y tick label
+    /// counts) to this 3D chart.
+    #[must_use]
+    pub fn with_grid_config(mut self, config: GridConfig) -> Self {
+        self.grid = config;
+        self
+    }
+
+    /// Returns the active [`GridConfig`] for this 3D chart.
+    #[must_use]
+    pub fn grid_config(&self) -> GridConfig {
+        self.grid
+    }
+
     /// Enables or disables 3D background grid lines (both major and minor) on the coordinate cube.
     ///
     /// Defaults to `true`. Axis edges and tick labels remain visible when the grid is disabled.
     #[must_use]
     pub fn with_grid(mut self, enabled: bool) -> Self {
-        self.grid = enabled;
+        self.grid.enabled = enabled;
         self
     }
 
     /// Returns whether 3D background grid lines are enabled (default `true`).
     #[must_use]
     pub fn grid(&self) -> bool {
-        self.grid
+        self.grid.enabled
     }
 
     /// Enables or disables minor (light) intermediate 3D grid lines between major ticks.
@@ -2113,14 +2211,14 @@ impl Chart3D {
     /// to draw only major grid lines aligned with the primary tick labels.
     #[must_use]
     pub fn with_minor_grid(mut self, enabled: bool) -> Self {
-        self.minor_grid = enabled;
+        self.grid.minor_grid = enabled;
         self
     }
 
     /// Returns whether minor (light) 3D grid lines are enabled (default `true`).
     #[must_use]
     pub fn minor_grid(&self) -> bool {
-        self.minor_grid
+        self.grid.minor_grid
     }
 
     /// Sets the target maximum number of 3D X-axis tick labels.
@@ -2128,14 +2226,14 @@ impl Chart3D {
     /// When unset (`None`), the renderer's default tick density heuristic is used.
     #[must_use]
     pub fn with_x_labels(mut self, count: usize) -> Self {
-        self.x_labels = Some(count);
+        self.grid.x_labels = Some(count);
         self
     }
 
     /// Returns the configured maximum number of 3D X-axis tick labels, if overridden.
     #[must_use]
     pub fn x_labels(&self) -> Option<usize> {
-        self.x_labels
+        self.grid.x_labels
     }
 
     /// Sets the target maximum number of 3D Y-axis tick labels.
@@ -2143,14 +2241,14 @@ impl Chart3D {
     /// When unset (`None`), the renderer's default tick density heuristic is used.
     #[must_use]
     pub fn with_y_labels(mut self, count: usize) -> Self {
-        self.y_labels = Some(count);
+        self.grid.y_labels = Some(count);
         self
     }
 
     /// Returns the configured maximum number of 3D Y-axis tick labels, if overridden.
     #[must_use]
     pub fn y_labels(&self) -> Option<usize> {
-        self.y_labels
+        self.grid.y_labels
     }
 
     /// Sets the target maximum number of 3D Z-axis tick labels.
@@ -2540,5 +2638,21 @@ mod tests {
         assert_eq!(custom_3d.y_labels(), Some(5));
         assert_eq!(custom_3d.z_labels(), Some(3));
         assert_eq!(custom_3d.minor_lines(), Some(1));
+
+        let shared = GridConfig::default()
+            .with_enabled(true)
+            .with_minor_grid(false)
+            .with_x_labels(6)
+            .with_y_labels(5);
+        let composed_2d = SingleChart::new("Composed 2D").with_grid_config(shared);
+        let composed_3d = Chart3D::new("Composed 3D")
+            .with_grid_config(shared)
+            .with_z_labels(4);
+        assert_eq!(composed_2d.grid_config(), shared);
+        assert_eq!(composed_3d.grid_config(), shared);
+        assert!(!composed_2d.minor_grid());
+        assert_eq!(composed_2d.x_labels(), Some(6));
+        assert_eq!(composed_3d.y_labels(), Some(5));
+        assert_eq!(composed_3d.z_labels(), Some(4));
     }
 }

@@ -18,7 +18,7 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 - **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
 - **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
 - **Secondary right Y-axis & custom tick formatters** – assign any 2D series to the right Y axis via `Series::on_secondary_y_axis()` (with independent linear/log scaling and bounds) and format 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) ticks & tooltips via `TickFormat` (`Fixed`, `Scientific`, `Unit`, `Si`, `Percent`, `Time`, `Custom`).
-- **Configurable 2D & 3D grid & tick density** – toggle minor intermediate grid lines (`with_minor_grid(false)`), cap minor lines per major interval (`with_minor_lines(n)`, `with_x_minor_lines(n)`, `with_y_minor_lines(n)`), hide background grids altogether (`with_grid(false)`), and tune axis tick label counts (`with_x_labels(n)` / `with_y_labels(n)` / `with_z_labels(n)`) on both `SingleChart` and `Chart3D`.
+- **Configurable 2D & 3D grid & tick density (`GridConfig`)** – compose a reusable `GridConfig` (`with_enabled`, `with_minor_grid`, `with_x_labels`, `with_y_labels`) and apply it via `with_grid_config(...)` on both `SingleChart` and `Chart3D`, or override per chart (`with_minor_lines(n)`, `with_x_minor_lines(n)`, `with_y_minor_lines(n)`, `with_z_labels(n)`).
 - **Direct SVG, PNG & GIF export** – `MultiChart::export(path, width, height, ExportFormat)` renders the full grid headlessly to `Svg`, `Png`, static `Gif`, or turntable `AnimatedGif`.
 - **Light & dark themes** – configurable `ChartTheme` (`ChartTheme::light()`, `ChartTheme::dark()`, or custom RGB palettes) across 2D charts, 3D charts, and image tiles.
 - **Vertical error bars (`±σ`)** – `PointData::with_y_err(err)` renders viewport-clipped vertical uncertainty bars with end caps underneath both `Scatter` and `Line` series, includes them in linear and log-safe auto-scaling, and shows `y ± err` in the 2D hover tooltip.
@@ -333,6 +333,59 @@ fn main() -> iced::Result {
 }
 ```
 
+### 5. Reusable Grid & Tick Density (`GridConfig`)
+
+Define a shared `GridConfig` preset once and apply it across any number of 2D (`SingleChart`) and 3D (`Chart3D`) tiles via `with_grid_config(...)`, while still allowing axis-specific overrides (`with_x_minor_lines`, `with_y_minor_lines`, `with_z_labels`, `with_minor_lines`, or `with_grid(false)`):
+
+```rust
+use cartesius::{
+    Chart3D, GridConfig, GridItem, MultiChart, Series, SeriesStyle, SingleChart, Surface3D,
+    run_static,
+};
+
+fn main() -> iced::Result {
+    // Shared dashboard grid preset: major grid lines only, ~5 X ticks, ~6 Y ticks.
+    // Note: `x_labels` / `y_labels` / `z_labels` are upper bounds (plotters picks nice
+    // 1/2/5 × 10^k steps up to that count, e.g. `6` on 0..100 yields 0, 20, 40, 60, 80, 100).
+    let dashboard_grid = GridConfig::default()
+        .with_minor_grid(false)
+        .with_x_labels(5)
+        .with_y_labels(6);
+
+    let cpu = SingleChart::new("CPU Usage (%)")
+        .add_series(
+            Series::new("CPU", SeriesStyle::Line { width: 2, color: Some([30, 136, 229]) })
+                .with_points([(0.0, 15.0), (30.0, 62.0), (60.0, 48.0)]),
+        )
+        .with_grid_config(dashboard_grid);
+
+    // Override per-chart: re-enable 1 horizontal midpoint line between major Y ticks
+    let mem = SingleChart::new("Memory (%)")
+        .add_series(
+            Series::new("RAM", SeriesStyle::Line { width: 2, color: Some([67, 160, 71]) })
+                .with_points([(0.0, 40.0), (30.0, 55.0), (60.0, 52.0)]),
+        )
+        .with_grid_config(dashboard_grid)
+        .with_minor_grid(true)
+        .with_x_minor_lines(0)
+        .with_y_minor_lines(1);
+
+    // Reuse the same GridConfig on a 3D chart and add Z-specific tick density
+    let thermal = Chart3D::new("Thermal Map")
+        .add_surface(Surface3D::from_fn("T", (0.0, 10.0), (0.0, 10.0), 12, 12, |x, y| {
+            35.0 + 0.3 * x * y
+        }))
+        .with_grid_config(dashboard_grid)
+        .with_z_labels(4);
+
+    run_static(
+        "GridConfig Demo",
+        MultiChart::new(vec![GridItem::from(cpu), GridItem::from(mem), GridItem::from(thermal)])
+            .with_columns(3),
+    )
+}
+```
+
 ---
 
 ## Running the Examples
@@ -360,6 +413,7 @@ cargo run --example scatter3d_rotate
 | Type | Purpose |
 | :--- | :--- |
 | `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
+| `GridConfig` | Reusable grid & tick-density configuration (`enabled`, `minor_grid`, `x_labels`, `y_labels`) composable into both `SingleChart` and `Chart3D` via `with_grid_config(...)`. |
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
 | `SeriesStyle` | `Line { width, color }`, `Scatter { radius, filled, color }`, or `Bars { bar_width, color }`. |
 | `YAxis` | Binds a 2D `Series` to the left `Primary` (default) or right `Secondary` Y axis (`on_secondary_y_axis()`). |

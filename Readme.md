@@ -386,6 +386,22 @@ fn main() -> iced::Result {
 }
 ```
 
+### 6. Concise & Reusable `SeriesStyle` Presets
+
+`SeriesStyle` is `Copy` and works across both 2D (`Series`) and 3D (`Series3D`). Use the `const fn` constructors (`line`, `scatter`, `scatter_outlined`, `bars`, `bars_with_width`) and `.with_color([r, g, b])` / `.with_auto_color()` to keep series definitions concise and reusable:
+
+```rust
+use cartesius::{Series, Series3D, SeriesStyle};
+
+let base_line = SeriesStyle::line(2);
+let cpu = Series::new("CPU", base_line.with_color([30, 136, 229]));
+let ram = Series::new("RAM", base_line.with_color([67, 160, 71]));
+
+let markers = Series3D::new("Samples", SeriesStyle::scatter(4));
+let hollow = Series::new("Reference", SeriesStyle::scatter_outlined(4));
+let hist = Series::new("Bins", SeriesStyle::bars_with_width(0.8).with_color([251, 140, 0]));
+```
+
 ---
 
 ## Running the Examples
@@ -415,7 +431,7 @@ cargo run --example scatter3d_rotate
 | `ChartTheme` | Color theme (`light()`, `dark()`, or custom) for backgrounds, axes, grids, and legends. |
 | `GridConfig` | Reusable grid & tick-density configuration (`enabled`, `minor_grid`, `x_labels`, `y_labels`) composable into both `SingleChart` and `Chart3D` via `with_grid_config(...)`. |
 | `PointData` / `Point3D` | 2D / 3D sample coordinates with optional per-point RGB color, pixel radius, and (for 2D) symmetric vertical uncertainty (`y_err`). |
-| `SeriesStyle` | `Line { width, color }`, `Scatter { radius, filled, color }`, or `Bars { bar_width, color }`. |
+| `SeriesStyle` | `Line { width, color }`, `Scatter { radius, filled, color }`, or `Bars { bar_width, color }` with ergonomic `const fn` constructors (`line`, `scatter`, `scatter_outlined`, `bars`, `bars_with_width`) and `.with_color(...)` / `.with_auto_color()` / `.color()`. |
 | `YAxis` | Binds a 2D `Series` to the left `Primary` (default) or right `Secondary` Y axis (`on_secondary_y_axis()`). |
 | `TickFormat` / `TimeFormat` | Configurable 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) tick & tooltip formatter (`Auto`, `Fixed`, `Scientific`, `Unit`, `Si`, `Percent`, `Time`, `Custom`). |
 | `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`), Y-axis selector, and `Series::histogram(...)` binning helper. |

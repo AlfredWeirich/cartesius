@@ -800,9 +800,202 @@ pub enum SeriesStyle {
 }
 
 impl SeriesStyle {
-    /// Returns the optional RGB color configured on this style.
+    /// Creates a [`SeriesStyle::Line`] with the given pixel stroke `width` and automatic palette
+    /// coloring (`color: None`).
+    ///
+    /// Chain [`SeriesStyle::with_color`] to assign an explicit RGB color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let auto = SeriesStyle::line(2);
+    /// assert_eq!(auto, SeriesStyle::Line { width: 2, color: None });
+    ///
+    /// let blue = SeriesStyle::line(2).with_color([30, 136, 229]);
+    /// assert_eq!(blue.color(), Some([30, 136, 229]));
+    /// ```
     #[must_use]
-    pub(crate) fn color(&self) -> Option<[u8; 3]> {
+    pub const fn line(width: u32) -> Self {
+        Self::Line { width, color: None }
+    }
+
+    /// Creates a filled [`SeriesStyle::Scatter`] with the given pixel marker `radius` and
+    /// automatic palette coloring (`filled: true`, `color: None`).
+    ///
+    /// Use [`SeriesStyle::scatter_outlined`] for hollow ring markers and chain
+    /// [`SeriesStyle::with_color`] to set an explicit RGB color.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let style = SeriesStyle::scatter(4).with_color([229, 57, 53]);
+    /// assert_eq!(
+    ///     style,
+    ///     SeriesStyle::Scatter {
+    ///         radius: 4,
+    ///         filled: true,
+    ///         color: Some([229, 57, 53]),
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn scatter(radius: u32) -> Self {
+        Self::Scatter {
+            radius,
+            filled: true,
+            color: None,
+        }
+    }
+
+    /// Creates an outlined (hollow) [`SeriesStyle::Scatter`] with the given pixel marker `radius`
+    /// and automatic palette coloring (`filled: false`, `color: None`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let hollow = SeriesStyle::scatter_outlined(5);
+    /// assert_eq!(
+    ///     hollow,
+    ///     SeriesStyle::Scatter {
+    ///         radius: 5,
+    ///         filled: false,
+    ///         color: None,
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn scatter_outlined(radius: u32) -> Self {
+        Self::Scatter {
+            radius,
+            filled: false,
+            color: None,
+        }
+    }
+
+    /// Creates a [`SeriesStyle::Bars`] with automatic bar-width inference (`bar_width: None`) and
+    /// automatic palette coloring (`color: None`).
+    ///
+    /// Use [`SeriesStyle::bars_with_width`] to specify an explicit bar width in X data units.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let bars = SeriesStyle::bars().with_color([67, 160, 71]);
+    /// assert_eq!(
+    ///     bars,
+    ///     SeriesStyle::Bars {
+    ///         bar_width: None,
+    ///         color: Some([67, 160, 71]),
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn bars() -> Self {
+        Self::Bars {
+            bar_width: None,
+            color: None,
+        }
+    }
+
+    /// Creates a [`SeriesStyle::Bars`] with an explicit `bar_width` in X data units and automatic
+    /// palette coloring (`color: None`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let bars = SeriesStyle::bars_with_width(0.8);
+    /// assert_eq!(
+    ///     bars,
+    ///     SeriesStyle::Bars {
+    ///         bar_width: Some(0.8),
+    ///         color: None,
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn bars_with_width(bar_width: f32) -> Self {
+        Self::Bars {
+            bar_width: Some(bar_width),
+            color: None,
+        }
+    }
+
+    /// Returns a copy of this style with an explicit RGB color (`[r, g, b]`) applied.
+    ///
+    /// Applies uniformly to [`SeriesStyle::Line`], [`SeriesStyle::Scatter`], and
+    /// [`SeriesStyle::Bars`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let base = SeriesStyle::line(2);
+    /// let red = base.with_color([229, 57, 53]);
+    /// let blue = base.with_color([30, 136, 229]);
+    /// assert_eq!(red.color(), Some([229, 57, 53]));
+    /// assert_eq!(blue.color(), Some([30, 136, 229]));
+    /// ```
+    #[must_use]
+    pub const fn with_color(self, rgb: [u8; 3]) -> Self {
+        match self {
+            Self::Line { width, .. } => Self::Line {
+                width,
+                color: Some(rgb),
+            },
+            Self::Scatter { radius, filled, .. } => Self::Scatter {
+                radius,
+                filled,
+                color: Some(rgb),
+            },
+            Self::Bars { bar_width, .. } => Self::Bars {
+                bar_width,
+                color: Some(rgb),
+            },
+        }
+    }
+
+    /// Returns a copy of this style with its explicit color cleared (`color: None`) so the
+    /// renderer selects a color automatically from the default series palette.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cartesius::SeriesStyle;
+    ///
+    /// let colored = SeriesStyle::scatter(3).with_color([0, 150, 136]);
+    /// assert_eq!(colored.with_auto_color().color(), None);
+    /// ```
+    #[must_use]
+    pub const fn with_auto_color(self) -> Self {
+        match self {
+            Self::Line { width, .. } => Self::Line { width, color: None },
+            Self::Scatter { radius, filled, .. } => Self::Scatter {
+                radius,
+                filled,
+                color: None,
+            },
+            Self::Bars { bar_width, .. } => Self::Bars {
+                bar_width,
+                color: None,
+            },
+        }
+    }
+
+    /// Returns the optional RGB color configured on this style (`None` means automatic palette
+    /// coloring).
+    #[must_use]
+    pub const fn color(&self) -> Option<[u8; 3]> {
         match *self {
             Self::Line { color, .. } | Self::Scatter { color, .. } | Self::Bars { color, .. } => {
                 color
@@ -2654,5 +2847,56 @@ mod tests {
         assert_eq!(composed_2d.x_labels(), Some(6));
         assert_eq!(composed_3d.y_labels(), Some(5));
         assert_eq!(composed_3d.z_labels(), Some(4));
+    }
+
+    #[test]
+    fn series_style_constructors_and_color_helpers_work_across_variants() {
+        let line = SeriesStyle::line(2);
+        assert_eq!(line, SeriesStyle::Line { width: 2, color: None });
+        assert_eq!(line.color(), None);
+
+        let colored_line = line.with_color([30, 136, 229]);
+        assert_eq!(colored_line.color(), Some([30, 136, 229]));
+        assert_eq!(colored_line.with_auto_color(), line);
+
+        let scatter = SeriesStyle::scatter(4).with_color([229, 57, 53]);
+        assert_eq!(
+            scatter,
+            SeriesStyle::Scatter {
+                radius: 4,
+                filled: true,
+                color: Some([229, 57, 53]),
+            }
+        );
+        assert_eq!(scatter.with_auto_color(), SeriesStyle::scatter(4));
+
+        let hollow = SeriesStyle::scatter_outlined(5);
+        assert_eq!(
+            hollow,
+            SeriesStyle::Scatter {
+                radius: 5,
+                filled: false,
+                color: None,
+            }
+        );
+
+        let bars = SeriesStyle::bars().with_color([67, 160, 71]);
+        assert_eq!(
+            bars,
+            SeriesStyle::Bars {
+                bar_width: None,
+                color: Some([67, 160, 71]),
+            }
+        );
+        assert_eq!(bars.with_auto_color(), SeriesStyle::bars());
+
+        let fixed_bars = SeriesStyle::bars_with_width(0.5);
+        assert_eq!(
+            fixed_bars,
+            SeriesStyle::Bars {
+                bar_width: Some(0.5),
+                color: None,
+            }
+        );
     }
 }

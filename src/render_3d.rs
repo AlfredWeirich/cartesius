@@ -273,6 +273,19 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     area: &DrawingArea<DB, Shift>,
     theme: &ChartTheme,
 ) {
+    let _ = draw_single_chart_3d_with_options(chart, camera, area, theme, false);
+}
+
+/// Renders a [`Chart3D`] onto `area`, optionally skipping CPU quad rendering for textured surfaces
+/// (when the `wgpu` shader layer renders them natively in `iced`), and returns the exact
+/// `plotters` plotting-area pixel range `(x_range, y_range)` for GPU alignment.
+pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
+    chart: &Chart3D,
+    camera: Camera3DView,
+    area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
+    skip_textured_surfaces: bool,
+) -> Option<(std::ops::Range<i32>, std::ops::Range<i32>)> {
     if let Some(bg) = theme.background_rgb()
         && let Err(err) = area.fill(&bg)
     {
@@ -298,10 +311,11 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         Ok(ctx) => ctx,
         Err(err) => {
             tracing::warn!(?err, "failed to build 3D chart context");
-            return;
+            return None;
         }
     };
 
+    let plot_pixel_range = chart_ctx.plotting_area().get_pixel_range();
     let (plot_w, plot_h) = chart_ctx.plotting_area().dim_in_pixel();
     let safe_scale = safe_projection_scale(camera.base_scale, plot_w, plot_h);
     chart_ctx.with_projection(|mut pb| {
@@ -372,7 +386,7 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
 
     if let Err(err) = axis_conf.draw() {
         tracing::warn!(?err, "failed to draw 3D chart axes");
-        return;
+        return Some(plot_pixel_range);
     }
 
     // Collect all scatter markers and surface quads so they can be globally depth-sorted
@@ -404,8 +418,23 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
         }
         let z_span = z_hi - z_lo;
 
+        if skip_textured_surfaces && surface.texture().is_some() {
+            if !surface.label.is_empty() {
+                let [r, g, b] = surface
+                    .texture()
+                    .map_or_else(|| surface.colormap().sample(0.65), |t| t.sample_rgb(0.5, 0.5));
+                legend_entries.push(LegendEntry {
+                    label: &surface.label,
+                    swatch: LegendSwatch::Rect {
+                        color: RGBColor(r, g, b),
+                    },
+                });
+            }
+            continue;
+        }
+
         let coord = chart_ctx.as_coord_spec();
-        let wf_color = surface.wireframe().then(|| fg.mix(0.28));
+        let wf_color = (surface.wireframe() && surface.texture().is_none()).then(|| fg.mix(0.28));
         for iy in 0..(ny - 1) {
             let y0 = ys[iy];
             let y1 = ys[iy + 1];
@@ -461,12 +490,18 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
                 let cz = 0.25 * (corners[0].2 + corners[1].2 + corners[2].2 + corners[3].2);
                 let depth = coord.projected_depth(&cx, &cy, &cz);
 
-                let z_norm = if z_span.abs() > f32::EPSILON {
-                    (0.25 * (z00 + z10 + z11 + z01) - z_lo) / z_span
+                let [r, g, b] = if let Some(tex) = surface.texture() {
+                    let u = (ix as f32 + 0.5) / (nx - 1) as f32;
+                    let v = (iy as f32 + 0.5) / (ny - 1) as f32;
+                    tex.sample_rgb(u, v)
                 } else {
-                    0.5
+                    let z_norm = if z_span.abs() > f32::EPSILON {
+                        (0.25 * (z00 + z10 + z11 + z01) - z_lo) / z_span
+                    } else {
+                        0.5
+                    };
+                    surface.colormap().sample(z_norm)
                 };
-                let [r, g, b] = surface.colormap().sample(z_norm);
                 let fill = RGBColor(r, g, b).mix(surface.alpha());
 
                 sorted_primitives.push((
@@ -682,6 +717,8 @@ pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
             tracing::warn!(?err, "failed to draw 3D axis label");
         }
     }
+
+    Some(plot_pixel_range)
 }
 
 #[cfg(test)]
@@ -941,6 +978,49 @@ mod tests {
             "expected disabling 3D grid entirely to draw fewer grid lines ({} vs {})",
             count_lines(&no_grid_svg),
             count_lines(&major_only_svg)
+        );
+    }
+
+    #[test]
+    fn textured_surface_renders_cpu_fallback_and_skips_when_gpu_enabled() {
+        use crate::model::{RawImage, Surface3D};
+
+        let img = RawImage::try_new("Solid", 2, 2, [12, 234, 56].repeat(4)).expect("img");
+        let surface = Surface3D::from_fn("Tex", (0.0, 1.0), (0.0, 1.0), 4, 4, |x, y| x * y)
+            .with_texture(img);
+        let chart = Chart3D::new("Textured Fallback").add_surface(surface);
+        let cam = Camera3DView {
+            pitch: 0.5,
+            yaw: 0.5,
+            base_scale: 0.7,
+            zoom: 1.0,
+            pan: (0.0, 0.0, 0.0),
+        };
+
+        let mut svg_cpu = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg_cpu, (480, 360)).into_drawing_area();
+            let range =
+                draw_single_chart_3d_with_options(&chart, cam, &root, &ChartTheme::light(), false);
+            assert!(range.is_some());
+            root.present().expect("present cpu textured svg");
+        }
+        assert!(
+            svg_cpu.contains("#0CEA38"),
+            "expected sampled texture RGB #0CEA38 in CPU SVG fallback"
+        );
+
+        let mut svg_gpu_base = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg_gpu_base, (480, 360)).into_drawing_area();
+            let range =
+                draw_single_chart_3d_with_options(&chart, cam, &root, &ChartTheme::light(), true);
+            assert!(range.is_some());
+            root.present().expect("present gpu base svg");
+        }
+        assert!(
+            svg_gpu_base.matches("<polygon ").count() < svg_cpu.matches("<polygon ").count(),
+            "expected skipping textured surface quads when GPU layer is active"
         );
     }
 }

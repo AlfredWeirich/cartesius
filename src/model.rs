@@ -574,6 +574,24 @@ impl RawImage {
         self.pixels = new_pixels;
         Ok(())
     }
+
+    /// Nearest-pixel RGB sample at normalized UV coordinates `(u, v)` in `0.0..=1.0`.
+    #[must_use]
+    pub(crate) fn sample_rgb(&self, u: f32, v: f32) -> [u8; 3] {
+        if self.width == 0 || self.height == 0 || self.pixels.len() < 3 {
+            return [128, 128, 128];
+        }
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let px = ((u * (self.width - 1) as f32).round() as usize).min(self.width as usize - 1);
+        let py = ((v * (self.height - 1) as f32).round() as usize).min(self.height as usize - 1);
+        let idx = (py * self.width as usize + px) * 3;
+        if idx + 2 < self.pixels.len() {
+            [self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]]
+        } else {
+            [128, 128, 128]
+        }
+    }
 }
 
 /// Data for a single sample in a 2D plot.
@@ -2011,6 +2029,7 @@ pub struct Surface3D {
     colormap: ColorMap,
     wireframe: bool,
     alpha: f64,
+    texture: Option<Arc<RawImage>>,
 }
 
 impl Surface3D {
@@ -2043,6 +2062,7 @@ impl Surface3D {
                 colormap: ColorMap::default(),
                 wireframe: true,
                 alpha: 0.9,
+                texture: None,
             };
         }
 
@@ -2067,6 +2087,7 @@ impl Surface3D {
             colormap: ColorMap::default(),
             wireframe: true,
             alpha: 0.9,
+            texture: None,
         }
     }
 
@@ -2099,6 +2120,7 @@ impl Surface3D {
             colormap: ColorMap::default(),
             wireframe: true,
             alpha: 0.9,
+            texture: None,
         })
     }
 
@@ -2161,6 +2183,31 @@ impl Surface3D {
     #[must_use]
     pub fn alpha(&self) -> f64 {
         self.alpha
+    }
+
+    /// Drapes an RGB8 [`RawImage`] texture across the surface grid (`u` along X, `v` along Y).
+    ///
+    /// Inside native `iced` windows, textured surfaces are rendered with hardware-accelerated
+    /// `wgpu` texture mapping and a `Depth32Float` Z-buffer. Headless vector/raster and HTML
+    /// exports fall back to per-quad texture sampling.
+    #[must_use]
+    pub fn with_texture(mut self, image: RawImage) -> Self {
+        self.texture = Some(Arc::new(image));
+        self
+    }
+
+    /// Drapes a shared [`Arc<RawImage>`] texture across the surface grid without cloning pixel
+    /// data.
+    #[must_use]
+    pub fn with_shared_texture(mut self, image: Arc<RawImage>) -> Self {
+        self.texture = Some(image);
+        self
+    }
+
+    /// Returns the optional RGB8 image texture attached to this surface.
+    #[must_use]
+    pub fn texture(&self) -> Option<&Arc<RawImage>> {
+        self.texture.as_ref()
     }
 }
 
@@ -2228,6 +2275,12 @@ impl Chart3D {
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    /// Returns `true` if at least one surface on this 3D chart carries an image texture.
+    #[must_use]
+    pub(crate) fn has_textured_surface(&self) -> bool {
+        self.surfaces.iter().any(|s| s.texture().is_some())
     }
 
     /// Replaces the 3D chart's series list.
@@ -2898,5 +2951,34 @@ mod tests {
                 color: None,
             }
         );
+    }
+
+    #[test]
+    fn surface3d_texture_builders_and_raw_image_sampling_work() {
+        // 2x2 image: top-left red, top-right green, bottom-left blue, bottom-right white
+        let pixels = vec![
+            255, 0, 0, 0, 255, 0, // row 0
+            0, 0, 255, 255, 255, 255, // row 1
+        ];
+        let img = RawImage::try_new("Checker", 2, 2, pixels).expect("valid 2x2 image");
+        assert_eq!(img.sample_rgb(0.0, 0.0), [255, 0, 0]);
+        assert_eq!(img.sample_rgb(1.0, 0.0), [0, 255, 0]);
+        assert_eq!(img.sample_rgb(0.0, 1.0), [0, 0, 255]);
+        assert_eq!(img.sample_rgb(1.0, 1.0), [255, 255, 255]);
+        assert_eq!(img.sample_rgb(-0.5, 2.0), [0, 0, 255]);
+        assert_eq!(img.sample_rgb(f32::NAN, f32::INFINITY), [255, 0, 0]);
+
+        let s1 = Surface3D::from_fn("Tex", (0.0, 1.0), (0.0, 1.0), 4, 4, |x, y| x + y)
+            .with_texture(img.clone());
+        assert_eq!(s1.texture().map(|t| (t.width(), t.height())), Some((2, 2)));
+
+        let shared = Arc::new(img);
+        let s2 = Surface3D::from_fn("Shared", (0.0, 1.0), (0.0, 1.0), 4, 4, |x, y| x - y)
+            .with_shared_texture(Arc::clone(&shared));
+        assert!(s2.texture().is_some());
+
+        let chart = Chart3D::new("3D").add_surface(s2);
+        assert!(chart.has_textured_surface());
+        assert!(!Chart3D::new("Plain").has_textured_surface());
     }
 }

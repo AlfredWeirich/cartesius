@@ -2,6 +2,8 @@
 
 ![3D Surface](https://raw.githubusercontent.com/AlfredWeirich/cartesius/master/assets/3D_Surface.gif)
 
+![3D Texture](https://raw.githubusercontent.com/AlfredWeirich/cartesius/master/assets/3D_Texture.png)
+
 A powerful, cache-friendly **multi-chart grid widget** for Rust built on top of
 [`iced`](https://github.com/iced-rs/iced) (`0.14`) and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 
@@ -14,7 +16,7 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 
 - **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or GPU texture handle for images), so live updates to one series never force static sibling tiles to redraw.
 - **GPU-accelerated images** – `GridItem::Image` uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required).
-- **Interactive depth-sorted 3D charts & surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`) plus built-in per-tile mouse drag rotation and scroll-wheel zoom (even inside `run_static`).
+- **Interactive depth-sorted 3D charts & GPU-textured surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`), plus hardware-accelerated `wgpu` image texture draping (`Surface3D::with_texture(RawImage)`) with a `Depth32Float` Z-buffer and built-in per-tile mouse drag rotation and scroll-wheel zoom.
 - **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
 - **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
 - **Secondary right Y-axis & custom tick formatters** – assign any 2D series to the right Y axis via `Series::on_secondary_y_axis()` (with independent linear/log scaling and bounds) and format 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`) ticks & tooltips via `TickFormat` (`Fixed`, `Scientific`, `Unit`, `Si`, `Percent`, `Time`, `Custom`).
@@ -409,6 +411,7 @@ let hist = Series::new("Bins", SeriesStyle::bars_with_width(0.8).with_color([251
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example textured_surface
 cargo run --example dual_axis_and_ticks
 cargo run --example surface_and_bars
 cargo run --example browser_export
@@ -437,7 +440,7 @@ cargo run --example scatter3d_rotate
 | `Series` / `Series3D` | Labeled 2D / 3D data series with optional sliding-window cap (`with_window`), Y-axis selector, and `Series::histogram(...)` binning helper. |
 | `LegendPosition` | Per-chart legend placement (`UpperLeft`, `UpperRight`, `LowerLeft`, `LowerRight`, `Hidden`). |
 | `SingleChart` | 2D Cartesian chart with title, axis labels (rotated −90° left Y and +90° right Y2), configurable margins, grid & tick-density controls (`with_grid`, `with_minor_grid`, `with_minor_lines`, `with_x_minor_lines`, `with_y_minor_lines`, `with_x_labels`, `with_y_labels`), linear/log primary & secondary Y axes, custom tick formatters, legend position, linked X-axis groups, and manual or auto-scaled bounds. |
-| `Surface3D` / `ColorMap` | 3D height-field surface mesh (`from_fn`, `try_from_grid`, wireframe, alpha) with built-in colormaps (`Viridis`, `Plasma`, `Turbo`, `Grayscale`). |
+| `Surface3D` / `ColorMap` | 3D height-field surface mesh (`from_fn`, `try_from_grid`, wireframe, alpha) with built-in colormaps (`Viridis`, `Plasma`, `Turbo`, `Grayscale`) or GPU-accelerated `wgpu` image texture draping (`with_texture`, `with_shared_texture`). |
 | `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers and `Surface3D` meshes, grid & tick-density controls (`with_grid`, `with_minor_grid`, `with_minor_lines`, `with_x_labels`, `with_y_labels`, `with_z_labels`), per-axis `TickFormat`, legend position, and local mouse drag/zoom. |
 | `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |

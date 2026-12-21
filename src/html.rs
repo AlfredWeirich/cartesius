@@ -681,13 +681,15 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
             z_hi = 1.0;
         }
         let z_span = z_hi - z_lo;
-        let [sr, sg, sb] = surface.colormap().sample(0.65);
+        let [sr, sg, sb] = surface
+            .texture()
+            .map_or_else(|| surface.colormap().sample(0.65), |t| t.sample_rgb(0.5, 0.5));
+        let wireframe = surface.wireframe() && surface.texture().is_none();
 
         let _ = write!(
             out,
-            r##"{{"label":"{}","nx":{nx},"ny":{ny},"wireframe":{},"alpha":{:.3},"swatch":"#{sr:02x}{sg:02x}{sb:02x}","xs":["##,
+            r##"{{"label":"{}","nx":{nx},"ny":{ny},"wireframe":{wireframe},"alpha":{:.3},"swatch":"#{sr:02x}{sg:02x}{sb:02x}","xs":["##,
             escape_json_str(&surface.label),
-            surface.wireframe(),
             surface.alpha(),
         );
         for (i, &x) in xs.iter().enumerate() {
@@ -722,21 +724,27 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
                     out.push(',');
                 }
                 first_col = false;
-                let z00 = zs[iy * nx + ix];
-                let z10 = zs[iy * nx + ix + 1];
-                let z11 = zs[(iy + 1) * nx + ix + 1];
-                let z01 = zs[(iy + 1) * nx + ix];
-                let z_norm = if z00.is_finite()
-                    && z10.is_finite()
-                    && z11.is_finite()
-                    && z01.is_finite()
-                    && z_span.abs() > f32::EPSILON
-                {
-                    (0.25 * (z00 + z10 + z11 + z01) - z_lo) / z_span
+                let [r, g, b] = if let Some(tex) = surface.texture() {
+                    let u = (ix as f32 + 0.5) / (nx - 1) as f32;
+                    let v = (iy as f32 + 0.5) / (ny - 1) as f32;
+                    tex.sample_rgb(u, v)
                 } else {
-                    0.5
+                    let z00 = zs[iy * nx + ix];
+                    let z10 = zs[iy * nx + ix + 1];
+                    let z11 = zs[(iy + 1) * nx + ix + 1];
+                    let z01 = zs[(iy + 1) * nx + ix];
+                    let z_norm = if z00.is_finite()
+                        && z10.is_finite()
+                        && z11.is_finite()
+                        && z01.is_finite()
+                        && z_span.abs() > f32::EPSILON
+                    {
+                        (0.25 * (z00 + z10 + z11 + z01) - z_lo) / z_span
+                    } else {
+                        0.5
+                    };
+                    surface.colormap().sample(z_norm)
                 };
-                let [r, g, b] = surface.colormap().sample(z_norm);
                 let _ = write!(out, "\"#{r:02x}{g:02x}{b:02x}\"");
             }
         }
@@ -2103,5 +2111,27 @@ mod tests {
         let loaded = fs::read_to_string(&tmp_path).expect("read saved html");
         let _ = fs::remove_file(&tmp_path);
         assert_eq!(loaded, html);
+    }
+
+    #[test]
+    fn html_export_samples_surface3d_texture_colors() {
+        let tex = RawImage::try_new("Teal", 2, 2, [16, 180, 170].repeat(4)).expect("tex");
+        let surf = Surface3D::from_fn("TexSurf", (0.0, 1.0), (0.0, 1.0), 3, 3, |x, y| x + y)
+            .with_texture(tex);
+        let c3 = Chart3D::new("Textured 3D").add_surface(surf);
+        let item = GridItem::from(c3);
+        let inputs = [HtmlTileInput {
+            item: &item,
+            view_2d: View2DTransform::default(),
+            camera_3d: Some(Camera3DView {
+                pitch: 0.5,
+                yaw: 0.5,
+                base_scale: 0.7,
+                zoom: 1.0,
+                pan: (0.0, 0.0, 0.0),
+            }),
+        }];
+        let html = render_multi_chart_html("Tex HTML", &inputs, (1, 1), 10, 10, ChartTheme::light());
+        assert!(html.contains("#10b4aa"), "expected sampled texture hex #10b4aa in HTML");
     }
 }

@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -27,7 +28,7 @@ use iced::event::Status;
 use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
 use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry};
-use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, text};
+use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, shader, text};
 use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
 use plotters::coord::Shift;
 use plotters::coord::ranged3d::ProjectionMatrixBuilder;
@@ -46,8 +47,9 @@ use crate::overlay_2d::{Hover2D, draw_2d_overlay};
 use crate::render_2d::{draw_single_chart, plot_margins_2d};
 use crate::render_3d::{
     Camera3DView, MARGIN_3D_BOTTOM, MARGIN_3D_LEFT, MARGIN_3D_RIGHT, MARGIN_3D_TOP,
-    draw_single_chart_3d, safe_projection_scale,
+    draw_single_chart_3d_with_options, safe_projection_scale,
 };
+use crate::shader_3d::{PlotArea3DCell, TexturedSurface3DProgram};
 use crate::theme::ChartTheme;
 
 /// Minimum tile width/height in pixels below which chart rendering is skipped to avoid degenerate layouts.
@@ -126,6 +128,7 @@ struct GridTile {
     view_2d: Cell<View2DTransform>,
     hover_2d: Cell<Option<Hover2D>>,
     camera_delta: Cell<Interactive3DDelta>,
+    plot_area_3d: PlotArea3DCell,
 }
 
 impl fmt::Debug for GridTile {
@@ -157,6 +160,7 @@ impl GridTile {
             view_2d: Cell::new(View2DTransform::default()),
             hover_2d: Cell::new(None),
             camera_delta: Cell::new(Interactive3DDelta::default()),
+            plot_area_3d: Rc::new(Cell::new(None)),
         }
     }
 
@@ -938,7 +942,16 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         if let (GridItem::Chart3D(chart), Some(camera)) =
             (&self.tile.item, self.tile.effective_3d_render_camera())
         {
-            draw_single_chart_3d(chart, camera, &root, &self.theme);
+            let range = draw_single_chart_3d_with_options(
+                chart,
+                camera,
+                &root,
+                &self.theme,
+                chart.has_textured_surface(),
+            );
+            self.tile
+                .plot_area_3d
+                .set(range.map(|(rx, ry)| ((rx.start, rx.end), (ry.start, ry.end))));
         }
     }
 }
@@ -2025,7 +2038,7 @@ impl MultiChart {
                     .height(Length::Fill)
                     .into()
             }
-            GridItem::Chart3D(_) => {
+            GridItem::Chart3D(chart) => {
                 let base_chart: Element<'a, Message> = ChartWidget::new(Tile3DView {
                     tile,
                     theme: self.theme,
@@ -2039,8 +2052,20 @@ impl MultiChart {
                     .height(Length::Fill)
                     .into();
 
-                Stack::new()
-                    .push(base_chart)
+                let mut stack = Stack::new().push(base_chart);
+                if chart.has_textured_surface() {
+                    let gpu_surface: Element<'a, Message> = shader(TexturedSurface3DProgram {
+                        chart,
+                        camera_fn: move || tile.effective_3d_render_camera(),
+                        plot_area: Rc::clone(&tile.plot_area_3d),
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into();
+                    stack = stack.push(gpu_surface);
+                }
+
+                stack
                     .push(overlay)
                     .width(Length::Fill)
                     .height(Length::Fill)

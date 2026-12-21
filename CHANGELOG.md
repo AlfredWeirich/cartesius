@@ -5,6 +5,14 @@ All notable changes to `cartesius` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-21
+
+### Added
+- Hardware-accelerated `wgpu` image texture draping on 3D height-field surfaces (`Surface3D::with_texture(RawImage)`, `Surface3D::with_shared_texture(Arc<RawImage>)`, `Surface3D::texture()`):
+  - Native `iced 0.14` windows render textured `Surface3D` meshes via a WGSL shader pipeline (`iced::widget::shader`) with bilinear texture sampling, two-sided directional shading, hardware `Depth32Float` Z-buffering, 3D bounding-box clipping, and live interactive rotation/pan/zoom.
+  - Headless vector/raster exports (`SVG`, `PNG`, `GIF`) and interactive HTML browser exports fall back to per-quad RGB texture sampling.
+- New interactive example `examples/textured_surface.rs` draping `assets/pic_small.png` onto a 3D wave surface.
+
 ## [0.3.5] - 2026-12-16
 
 ### Added

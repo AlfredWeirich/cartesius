@@ -255,6 +255,8 @@ mod render_3d;
 mod runner;
 /// Non-modal multi-window `iced` plot session (`iced::daemon` + bounded worker bridge).
 mod session;
+/// Hardware-accelerated `wgpu` 3D textured surface shader for `iced 0.14`.
+mod shader_3d;
 /// Configurable light, dark, and custom RGB color themes.
 mod theme;
 

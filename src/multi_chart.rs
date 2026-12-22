@@ -22,14 +22,15 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 #[cfg(test)]
 use iced::event::Status;
 use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
-use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry};
+use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry, Path, Stroke};
 use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, shader, text};
-use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle};
+use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle, Size};
+use iced::window;
 use plotters::coord::Shift;
 use plotters::coord::ranged3d::ProjectionMatrixBuilder;
 use plotters::prelude::*;
@@ -42,7 +43,7 @@ use crate::layout::{
     View2DTransform, apply_box_zoom_2d, calculate_grid, resolve_2d_bounds_with_view,
     screen_frac_to_data, sync_x_view_from_range,
 };
-use crate::model::{Chart3D, GridItem, Point3D, PointData, RawImage, SingleChart};
+use crate::model::{Chart3D, GridItem, ImageFit, Point3D, PointData, RawImage, SingleChart};
 use crate::overlay_2d::{Hover2D, draw_2d_overlay};
 use crate::render_2d::{draw_single_chart, plot_margins_2d};
 use crate::render_3d::{
@@ -79,22 +80,17 @@ const DOUBLE_CLICK_MAX_DIST_SQ: f32 = 36.0;
 
 /// Converts a validated RGB8 slice into a tightly packed RGBA8 [`Bytes`] buffer (alpha = 255)
 /// suitable for zero-copy GPU texture handles in `iced`.
+#[cfg(test)]
 pub(crate) fn rgb8_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
-    let pixel_count = rgb.len() / 3;
-    let mut out = BytesMut::with_capacity(pixel_count * 4);
-    for chunk in rgb.as_chunks::<3>().0 {
-        out.put_u8(chunk[0]);
-        out.put_u8(chunk[1]);
-        out.put_u8(chunk[2]);
-        out.put_u8(255);
-    }
-    out.freeze()
+    crate::model::rgb8_slice_to_rgba8_bytes(rgb)
 }
 
 /// Builds an `iced` RGBA8 GPU texture handle from a [`RawImage`].
+///
+/// For RGBA8 images created via [`RawImage::try_new_rgba`] / [`RawImage::try_replace_rgba`],
+/// this reuses the backing [`Bytes`] buffer with O(1) zero-copy reference counting.
 fn build_image_handle(img: &RawImage) -> iced_image::Handle {
-    let rgba = rgb8_to_rgba8_bytes(img.pixels());
-    iced_image::Handle::from_rgba(img.width(), img.height(), rgba)
+    iced_image::Handle::from_rgba(img.width(), img.height(), img.to_rgba_bytes())
 }
 
 /// Per-tile interactive camera delta accumulated from mouse drag, scroll zoom, and panning.
@@ -1095,6 +1091,521 @@ impl<Message> canvas::Program<Message> for Tile3DOverlay<'_> {
     }
 }
 
+/// Mouse button reported by [`ImageEvent::Click`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImageMouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Middle (wheel) mouse button.
+    Middle,
+}
+
+/// Interactive pointer and viewport event emitted by [`RawImage`] tiles when rendered via
+/// [`MultiChart::to_element_with_image_events`].
+///
+/// Pixel coordinates (`pixel`, `start_pixel`, `end_pixel`) are expressed in the source image's
+/// coordinate space (`0.0..=img.width()` horizontally, `0.0..=img.height()` vertically), while
+/// normalized coordinates (`uv`, `start_uv`, `end_uv`) lie in `0.0..=1.0`, automatically
+/// accounting for [`ImageFit`] scaling and letterboxing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImageEvent {
+    /// A mouse click inside the rendered image area.
+    ///
+    /// When [`RawImage::with_box_select`] is enabled, a left-button press/release whose drag
+    /// distance is below the box-selection threshold emits [`Self::Click`] instead of
+    /// [`Self::BoxSelect`].
+    Click {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+        /// Mouse button that triggered the click.
+        button: ImageMouseButton,
+        /// Exact image pixel coordinates `(x, y)` in `[0.0..=width, 0.0..=height]`.
+        pixel: (f32, f32),
+        /// Normalized UV coordinates `(u, v)` in `[0.0..=1.0, 0.0..=1.0]`.
+        uv: (f32, f32),
+        /// Active keyboard modifiers at the time of the click.
+        modifiers: keyboard::Modifiers,
+    },
+    /// A completed left-drag rectangular selection over the image (requires
+    /// [`RawImage::with_box_select`] to be `true`).
+    ///
+    /// `start_pixel` / `start_uv` represent the normalized top-left corner and `end_pixel` /
+    /// `end_uv` represent the normalized bottom-right corner, both clamped to the visible image.
+    BoxSelect {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+        /// Top-left corner in image pixel coordinates.
+        start_pixel: (f32, f32),
+        /// Bottom-right corner in image pixel coordinates.
+        end_pixel: (f32, f32),
+        /// Top-left corner in normalized UV coordinates (`0.0..=1.0`).
+        start_uv: (f32, f32),
+        /// Bottom-right corner in normalized UV coordinates (`0.0..=1.0`).
+        end_uv: (f32, f32),
+        /// Active keyboard modifiers at the time of release.
+        modifiers: keyboard::Modifiers,
+    },
+    /// Mouse wheel scroll over the rendered image area.
+    Scroll {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+        /// Vertical scroll delta in line units (positive = scroll up / zoom in).
+        delta_y: f32,
+        /// Exact image pixel coordinates `(x, y)` under the cursor.
+        pixel: (f32, f32),
+        /// Normalized UV coordinates `(u, v)` under the cursor.
+        uv: (f32, f32),
+        /// Active keyboard modifiers at the time of scrolling.
+        modifiers: keyboard::Modifiers,
+    },
+    /// Pointer movement inside the rendered image area.
+    Hover {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+        /// Exact image pixel coordinates `(x, y)` under the cursor.
+        pixel: (f32, f32),
+        /// Normalized UV coordinates `(u, v)` under the cursor.
+        uv: (f32, f32),
+    },
+    /// Pointer left the rendered image area (including moving into letterbox margins).
+    HoverLeft {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+    },
+    /// Emitted when the logical pixel dimensions allocated to this image widget change.
+    ViewportResized {
+        /// Zero-based index of the [`GridItem::Image`] tile within [`MultiChart`].
+        tile_idx: usize,
+        /// New logical viewport width in pixels (`>= 1`).
+        width: u32,
+        /// New logical viewport height in pixels (`>= 1`).
+        height: u32,
+    },
+}
+
+/// Converts [`ImageFit`] to `iced`'s [`ContentFit`].
+#[must_use]
+fn image_content_fit(fit: ImageFit) -> ContentFit {
+    match fit {
+        ImageFit::Contain => ContentFit::Contain,
+        ImageFit::Fill => ContentFit::Fill,
+        ImageFit::Cover => ContentFit::Cover,
+        ImageFit::ScaleDown => ContentFit::ScaleDown,
+    }
+}
+
+/// Computes the rendered destination rectangle of an image (`img_width × img_height`) inside a
+/// widget of size `bounds_size` under `fit`, in widget-local coordinates.
+///
+/// For [`ImageFit::Cover`], the returned rectangle may extend beyond `0..bounds_size` when
+/// the image is cropped along one axis.
+#[must_use]
+fn rendered_image_rect(
+    bounds_size: Size,
+    img_width: u32,
+    img_height: u32,
+    fit: ImageFit,
+) -> Option<Rectangle> {
+    let bw = bounds_size.width;
+    let bh = bounds_size.height;
+    let iw = img_width as f32;
+    let ih = img_height as f32;
+    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 || iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+
+    match fit {
+        ImageFit::Fill => Some(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: bw,
+            height: bh,
+        }),
+        ImageFit::Contain => {
+            let scale = (bw / iw).min(bh / ih);
+            let w = iw * scale;
+            let h = ih * scale;
+            Some(Rectangle {
+                x: (bw - w) * 0.5,
+                y: (bh - h) * 0.5,
+                width: w,
+                height: h,
+            })
+        }
+        ImageFit::Cover => {
+            let scale = (bw / iw).max(bh / ih);
+            let w = iw * scale;
+            let h = ih * scale;
+            Some(Rectangle {
+                x: (bw - w) * 0.5,
+                y: (bh - h) * 0.5,
+                width: w,
+                height: h,
+            })
+        }
+        ImageFit::ScaleDown => {
+            let scale = (bw / iw).min(bh / ih).min(1.0);
+            let w = iw * scale;
+            let h = ih * scale;
+            Some(Rectangle {
+                x: (bw - w) * 0.5,
+                y: (bh - h) * 0.5,
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
+/// Maps a widget-local point into `(pixel_coords, uv_coords)` of the rendered image.
+///
+/// When `clamp` is `false`, points outside the visible portion of the image (e.g. letterbox bars)
+/// return `None`. When `clamp` is `true`, the point is clamped onto the visible image rectangle.
+#[must_use]
+fn local_point_to_image_coords(
+    local: Point,
+    bounds_size: Size,
+    img_width: u32,
+    img_height: u32,
+    fit: ImageFit,
+    clamp: bool,
+) -> Option<((f32, f32), (f32, f32))> {
+    let rect = rendered_image_rect(bounds_size, img_width, img_height, fit)?;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+
+    let vis_x0 = rect.x.max(0.0);
+    let vis_y0 = rect.y.max(0.0);
+    let vis_x1 = (rect.x + rect.width).min(bounds_size.width);
+    let vis_y1 = (rect.y + rect.height).min(bounds_size.height);
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+        return None;
+    }
+
+    let (lx, ly) = if clamp {
+        (local.x.clamp(vis_x0, vis_x1), local.y.clamp(vis_y0, vis_y1))
+    } else {
+        if local.x < vis_x0 || local.x > vis_x1 || local.y < vis_y0 || local.y > vis_y1 {
+            return None;
+        }
+        (local.x, local.y)
+    };
+
+    let u = ((lx - rect.x) / rect.width).clamp(0.0, 1.0);
+    let v = ((ly - rect.y) / rect.height).clamp(0.0, 1.0);
+    let px = (u * img_width as f32).clamp(0.0, img_width as f32);
+    let py = (v * img_height as f32).clamp(0.0, img_height as f32);
+    Some(((px, py), (u, v)))
+}
+
+/// Widget-local interaction state tracked by `iced` for an interactive [`RawImage`] tile overlay.
+#[derive(Default)]
+struct TileImageOverlayState {
+    box_drag: Option<(Point, Point)>,
+    modifiers: keyboard::Modifiers,
+    was_hovered: bool,
+    last_viewport: Option<(u32, u32)>,
+}
+
+/// Shared callback type forwarding [`ImageEvent`]s into the host `iced` application's `Message`.
+type ImageEventHandler<'a, Message> = Rc<dyn Fn(ImageEvent) -> Message + 'a>;
+
+/// Lightweight `iced::widget::canvas::Program` layered directly over a [`RawImage`] widget to
+/// emit [`ImageEvent`]s and draw interactive box-selection previews without re-uploading textures.
+struct TileImageOverlay<'a, Message> {
+    tile_idx: usize,
+    img_width: u32,
+    img_height: u32,
+    fit: ImageFit,
+    box_select: bool,
+    on_event: ImageEventHandler<'a, Message>,
+}
+
+impl<Message> canvas::Program<Message> for TileImageOverlay<'_, Message> {
+    type State = TileImageOverlayState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Option<Action<Message>> {
+        match event {
+            Event::Window(window::Event::Resized(_) | window::Event::RedrawRequested(_)) => {
+                let w = bounds.width.round().max(0.0) as u32;
+                let h = bounds.height.round().max(0.0) as u32;
+                if w > 0 && h > 0 && state.last_viewport != Some((w, h)) {
+                    state.last_viewport = Some((w, h));
+                    return Some(Action::publish((self.on_event)(
+                        ImageEvent::ViewportResized {
+                            tile_idx: self.tile_idx,
+                            width: w,
+                            height: h,
+                        },
+                    )));
+                }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = *modifiers;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(local) = cursor.position_in(bounds)
+                    && let Some((pixel, uv)) = local_point_to_image_coords(
+                        local,
+                        bounds.size(),
+                        self.img_width,
+                        self.img_height,
+                        self.fit,
+                        false,
+                    )
+                {
+                    if self.box_select {
+                        state.box_drag = Some((local, local));
+                        return Some(Action::request_redraw().and_capture());
+                    }
+                    return Some(
+                        Action::publish((self.on_event)(ImageEvent::Click {
+                            tile_idx: self.tile_idx,
+                            button: ImageMouseButton::Left,
+                            pixel,
+                            uv,
+                            modifiers: state.modifiers,
+                        }))
+                        .and_capture(),
+                    );
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(button @ (mouse::Button::Right | mouse::Button::Middle))) => {
+                if let Some(local) = cursor.position_in(bounds)
+                    && let Some((pixel, uv)) = local_point_to_image_coords(
+                        local,
+                        bounds.size(),
+                        self.img_width,
+                        self.img_height,
+                        self.fit,
+                        false,
+                    )
+                {
+                    let btn = match button {
+                        mouse::Button::Right => ImageMouseButton::Right,
+                        _ => ImageMouseButton::Middle,
+                    };
+                    return Some(
+                        Action::publish((self.on_event)(ImageEvent::Click {
+                            tile_idx: self.tile_idx,
+                            button: btn,
+                            pixel,
+                            uv,
+                            modifiers: state.modifiers,
+                        }))
+                        .and_capture(),
+                    );
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some((start, current)) = state.box_drag.take() {
+                    let dx = (current.x - start.x).abs();
+                    let dy = (current.y - start.y).abs();
+                    if dx >= MIN_BOX_ZOOM_PX && dy >= MIN_BOX_ZOOM_PX {
+                        let p0 = Point::new(start.x.min(current.x), start.y.min(current.y));
+                        let p1 = Point::new(start.x.max(current.x), start.y.max(current.y));
+                        if let (Some((start_pixel, start_uv)), Some((end_pixel, end_uv))) = (
+                            local_point_to_image_coords(
+                                p0,
+                                bounds.size(),
+                                self.img_width,
+                                self.img_height,
+                                self.fit,
+                                true,
+                            ),
+                            local_point_to_image_coords(
+                                p1,
+                                bounds.size(),
+                                self.img_width,
+                                self.img_height,
+                                self.fit,
+                                true,
+                            ),
+                        ) {
+                            return Some(
+                                Action::publish((self.on_event)(ImageEvent::BoxSelect {
+                                    tile_idx: self.tile_idx,
+                                    start_pixel,
+                                    end_pixel,
+                                    start_uv,
+                                    end_uv,
+                                    modifiers: state.modifiers,
+                                }))
+                                .and_capture(),
+                            );
+                        }
+                    } else if let Some((pixel, uv)) = local_point_to_image_coords(
+                        current,
+                        bounds.size(),
+                        self.img_width,
+                        self.img_height,
+                        self.fit,
+                        true,
+                    ) {
+                        return Some(
+                            Action::publish((self.on_event)(ImageEvent::Click {
+                                tile_idx: self.tile_idx,
+                                button: ImageMouseButton::Left,
+                                pixel,
+                                uv,
+                                modifiers: state.modifiers,
+                            }))
+                            .and_capture(),
+                        );
+                    }
+                    return Some(Action::request_redraw().and_capture());
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some((_, current)) = &mut state.box_drag {
+                    *current = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    return Some(Action::request_redraw().and_capture());
+                }
+
+                if let Some(local) = cursor.position_in(bounds)
+                    && let Some((pixel, uv)) = local_point_to_image_coords(
+                        local,
+                        bounds.size(),
+                        self.img_width,
+                        self.img_height,
+                        self.fit,
+                        false,
+                    )
+                {
+                    state.was_hovered = true;
+                    return Some(Action::publish((self.on_event)(ImageEvent::Hover {
+                        tile_idx: self.tile_idx,
+                        pixel,
+                        uv,
+                    })));
+                } else if state.was_hovered {
+                    state.was_hovered = false;
+                    return Some(Action::publish((self.on_event)(ImageEvent::HoverLeft {
+                        tile_idx: self.tile_idx,
+                    })));
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.was_hovered {
+                    state.was_hovered = false;
+                    return Some(Action::publish((self.on_event)(ImageEvent::HoverLeft {
+                        tile_idx: self.tile_idx,
+                    })));
+                }
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if let Some(local) = cursor.position_in(bounds)
+                    && let Some((pixel, uv)) = local_point_to_image_coords(
+                        local,
+                        bounds.size(),
+                        self.img_width,
+                        self.img_height,
+                        self.fit,
+                        false,
+                    )
+                {
+                    let delta_y = match *delta {
+                        ScrollDelta::Lines { y, .. } => y,
+                        ScrollDelta::Pixels { y, .. } => y / 30.0,
+                    };
+                    return Some(
+                        Action::publish((self.on_event)(ImageEvent::Scroll {
+                            tile_idx: self.tile_idx,
+                            delta_y,
+                            pixel,
+                            uv,
+                            modifiers: state.modifiers,
+                        }))
+                        .and_capture(),
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        None
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Vec<Geometry> {
+        let Some((start, current)) = state.box_drag else {
+            return Vec::new();
+        };
+        let Some(rect) = rendered_image_rect(bounds.size(), self.img_width, self.img_height, self.fit)
+        else {
+            return Vec::new();
+        };
+
+        let vis_x0 = rect.x.max(0.0);
+        let vis_y0 = rect.y.max(0.0);
+        let vis_x1 = (rect.x + rect.width).min(bounds.width);
+        let vis_y1 = (rect.y + rect.height).min(bounds.height);
+
+        let x0 = start.x.min(current.x).clamp(vis_x0, vis_x1);
+        let x1 = start.x.max(current.x).clamp(vis_x0, vis_x1);
+        let y0 = start.y.min(current.y).clamp(vis_y0, vis_y1);
+        let y1 = start.y.max(current.y).clamp(vis_y0, vis_y1);
+        let w = (x1 - x0).max(0.0);
+        let h = (y1 - y0).max(0.0);
+
+        if w < 1.0 || h < 1.0 {
+            return Vec::new();
+        }
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        let sel = Path::rectangle(Point::new(x0, y0), Size::new(w, h));
+        frame.fill(&sel, Color::from_rgba8(30, 136, 229, 0.16));
+        frame.stroke(
+            &sel,
+            Stroke::default()
+                .with_width(1.5)
+                .with_color(Color::from_rgba8(30, 136, 229, 0.85)),
+        );
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Interaction {
+        if state.box_drag.is_some() {
+            return Interaction::Crosshair;
+        }
+        if self.box_select
+            && let Some(local) = cursor.position_in(bounds)
+            && local_point_to_image_coords(
+                local,
+                bounds.size(),
+                self.img_width,
+                self.img_height,
+                self.fit,
+                false,
+            )
+            .is_some()
+        {
+            return Interaction::Crosshair;
+        }
+        Interaction::Idle
+    }
+}
+
 /// Grid layout strategy controlling how tiles are arranged into rows and columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GridLayout {
@@ -1642,6 +2153,104 @@ impl MultiChart {
         Ok(())
     }
 
+    /// Replaces the dimensions and RGB8 pixel buffer of an image tile and uploads a fresh GPU
+    /// texture handle.
+    ///
+    /// Unlike [`Self::set_image_data`], this method supports changing `(width, height)` (for
+    /// example when re-rendering a pixel buffer after a viewport resize) while preserving the
+    /// image's title and display options (`fit`, `padding`, `box_select`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`], [`CartesiusError::WrongItemKind`],
+    /// [`CartesiusError::InvalidImageDimensions`], or [`CartesiusError::InvalidImageBuffer`].
+    pub fn replace_image_data(
+        &mut self,
+        idx: usize,
+        width: u32,
+        height: u32,
+        new_pixels: Vec<u8>,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Image(img) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Image",
+            });
+        };
+        img.try_replace(width, height, new_pixels)?;
+        tile.refresh_image_handle();
+        tile.invalidate();
+        Ok(())
+    }
+
+    /// Replaces the pixel buffer of an image tile with a zero-copy RGBA8 [`Bytes`] buffer
+    /// matching its current dimensions and uploads a fresh GPU texture handle without
+    /// RGB→RGBA conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`], [`CartesiusError::WrongItemKind`],
+    /// [`CartesiusError::InvalidImageDimensions`], or [`CartesiusError::InvalidImageBuffer`].
+    pub fn set_image_rgba_data(
+        &mut self,
+        idx: usize,
+        new_pixels: impl Into<Bytes>,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Image(img) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Image",
+            });
+        };
+        img.set_rgba_pixels(new_pixels)?;
+        tile.refresh_image_handle();
+        tile.invalidate();
+        Ok(())
+    }
+
+    /// Replaces the dimensions and pixel buffer of an image tile with a zero-copy RGBA8 [`Bytes`]
+    /// buffer and uploads a fresh GPU texture handle without RGB→RGBA conversion.
+    ///
+    /// Preserves the image's title and display options (`fit`, `padding`, `box_select`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::IndexOutOfBounds`], [`CartesiusError::WrongItemKind`],
+    /// [`CartesiusError::InvalidImageDimensions`], or [`CartesiusError::InvalidImageBuffer`].
+    pub fn replace_image_rgba_data(
+        &mut self,
+        idx: usize,
+        width: u32,
+        height: u32,
+        new_pixels: impl Into<Bytes>,
+    ) -> Result<(), CartesiusError> {
+        let len = self.tiles.len();
+        let tile = self
+            .tiles
+            .get_mut(idx)
+            .ok_or(CartesiusError::IndexOutOfBounds { idx, len })?;
+        let GridItem::Image(img) = &mut tile.item else {
+            return Err(CartesiusError::WrongItemKind {
+                idx,
+                expected: "Image",
+            });
+        };
+        img.try_replace_rgba(width, height, new_pixels)?;
+        tile.refresh_image_handle();
+        tile.invalidate();
+        Ok(())
+    }
+
     /// Shifts the visible 2D viewport of tile `idx` by normalized fractions `(delta_x, delta_y)`
     /// of its base axis spans and invalidates only that tile's cache.
     ///
@@ -1855,6 +2464,30 @@ impl MultiChart {
     where
         Message: 'a,
     {
+        self.build_grid_element(None)
+    }
+
+    /// Builds a native `iced` grid [`Element`] whose [`RawImage`] tiles emit interactive
+    /// [`ImageEvent`]s (clicks, box selections, scroll-wheel zoom, hover coordinates, and
+    /// viewport resize notifications) mapped into the host application's `Message` type.
+    ///
+    /// 2D and 3D chart tiles retain all of their built-in local mouse interactions.
+    #[must_use]
+    pub fn to_element_with_image_events<'a, Message>(
+        &'a self,
+        on_image_event: impl Fn(ImageEvent) -> Message + 'a,
+    ) -> Element<'a, Message>
+    where
+        Message: 'a,
+    {
+        let handler: ImageEventHandler<'a, Message> = Rc::new(on_image_event);
+        self.build_grid_element(Some(&handler))
+    }
+
+    fn build_grid_element<'a, Message: 'a>(
+        &'a self,
+        on_image_event: Option<&ImageEventHandler<'a, Message>>,
+    ) -> Element<'a, Message> {
         let n = self.tiles.len();
         if n == 0 {
             return Space::new().width(Length::Fill).height(Length::Fill).into();
@@ -1875,7 +2508,7 @@ impl MultiChart {
             for c in 0..cols {
                 let idx = r * cols + c;
                 if self.tiles.get(idx).is_some() {
-                    row = row.push(self.tile_element(idx));
+                    row = row.push(self.tile_element(idx, on_image_event));
                 } else {
                     row = row.push(Space::new().width(Length::Fill).height(Length::Fill));
                 }
@@ -2010,7 +2643,11 @@ impl MultiChart {
         open_html_in_browser(&html)
     }
 
-    fn tile_element<'a, Message: 'a>(&'a self, tile_idx: usize) -> Element<'a, Message> {
+    fn tile_element<'a, Message: 'a>(
+        &'a self,
+        tile_idx: usize,
+        on_image_event: Option<&ImageEventHandler<'a, Message>>,
+    ) -> Element<'a, Message> {
         let tile = &self.tiles[tile_idx];
         match &tile.item {
             GridItem::Chart(_) => {
@@ -2088,17 +2725,41 @@ impl MultiChart {
                 }
 
                 if let Some(handle) = &tile.image_handle {
-                    col = col.push(
-                        iced_image(handle.clone())
-                            .width(Length::Fill)
-                            .height(Length::Fill)
-                            .content_fit(ContentFit::Contain),
-                    );
+                    let image_widget: Element<'a, Message> = iced_image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(image_content_fit(img.fit()))
+                        .into();
+
+                    if let Some(handler) = on_image_event {
+                        let overlay: Element<'a, Message> = canvas::Canvas::new(TileImageOverlay {
+                            tile_idx,
+                            img_width: img.width(),
+                            img_height: img.height(),
+                            fit: img.fit(),
+                            box_select: img.box_select(),
+                            on_event: Rc::clone(handler),
+                        })
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into();
+
+                        col = col.push(
+                            Stack::new()
+                                .push(image_widget)
+                                .push(overlay)
+                                .width(Length::Fill)
+                                .height(Length::Fill),
+                        );
+                    } else {
+                        col = col.push(image_widget);
+                    }
                 }
 
+                let padding = img.padding();
                 if let Some([r, g, b]) = self.theme.background {
                     container(col)
-                        .padding(6)
+                        .padding(padding)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .style(move |_| container::Style {
@@ -2108,7 +2769,7 @@ impl MultiChart {
                         .into()
                 } else {
                     container(col)
-                        .padding(6)
+                        .padding(padding)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into()
@@ -2782,5 +3443,438 @@ mod tests {
 
         let roundtripped = MultiChart::from_spec(fixed.into_spec());
         assert_eq!(roundtripped.grid_dimensions(), (2, 2));
+    }
+
+    #[test]
+    fn replace_image_data_resizes_tile_and_isolates_cache_invalidation() {
+        let img = RawImage::try_new("Dynamic", 2, 2, vec![10; 12])
+            .expect("valid 2x2")
+            .with_fit(ImageFit::Fill)
+            .with_padding(0)
+            .with_box_select(true);
+        let sibling = SingleChart::new("Static");
+
+        let mut mc = MultiChart::new(vec![img.into(), sibling.into()]);
+        assert_eq!(mc.tile_cache_generation(0), Some(0));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+
+        // Resize image tile from 2x2 to 5x3
+        mc.replace_image_data(0, 5, 3, vec![99; 5 * 3 * 3])
+            .expect("resize image tile");
+        let updated = mc.image(0).expect("image tile 0");
+        assert_eq!(updated.width(), 5);
+        assert_eq!(updated.height(), 3);
+        assert_eq!(updated.fit(), ImageFit::Fill);
+        assert_eq!(updated.padding(), 0);
+        assert!(updated.box_select());
+        assert_eq!(mc.tile_cache_generation(0), Some(1));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+
+        // Typed errors
+        assert_eq!(
+            mc.replace_image_data(9, 2, 2, vec![0; 12]),
+            Err(CartesiusError::IndexOutOfBounds { idx: 9, len: 2 })
+        );
+        assert_eq!(
+            mc.replace_image_data(1, 2, 2, vec![0; 12]),
+            Err(CartesiusError::WrongItemKind {
+                idx: 1,
+                expected: "Image",
+            })
+        );
+        assert_eq!(
+            mc.replace_image_data(0, 0, 2, Vec::new()),
+            Err(CartesiusError::InvalidImageDimensions {
+                width: 0,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            mc.replace_image_data(0, 2, 2, vec![0; 5]),
+            Err(CartesiusError::InvalidImageBuffer {
+                width: 2,
+                height: 2,
+                expected: 12,
+                actual: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn image_coord_mapping_handles_contain_fill_cover_and_scale_down() {
+        // 200x100 image inside a 400x400 widget
+        let bounds = Size::new(400.0, 400.0);
+
+        // Contain: rendered at y in [100, 300], x in [0, 400]
+        assert!(
+            local_point_to_image_coords(Point::new(200.0, 50.0), bounds, 200, 100, ImageFit::Contain, false)
+                .is_none()
+        );
+        let (clamped_px, clamped_uv) = local_point_to_image_coords(
+            Point::new(200.0, 50.0),
+            bounds,
+            200,
+            100,
+            ImageFit::Contain,
+            true,
+        )
+        .expect("clamped contain");
+        assert!((clamped_px.0 - 100.0).abs() < 1e-4 && clamped_px.1.abs() < 1e-4);
+        assert!((clamped_uv.0 - 0.5).abs() < 1e-5 && clamped_uv.1.abs() < 1e-5);
+
+        let (mid_px, mid_uv) = local_point_to_image_coords(
+            Point::new(200.0, 200.0),
+            bounds,
+            200,
+            100,
+            ImageFit::Contain,
+            false,
+        )
+        .expect("center contain");
+        assert!((mid_px.0 - 100.0).abs() < 1e-4 && (mid_px.1 - 50.0).abs() < 1e-4);
+        assert!((mid_uv.0 - 0.5).abs() < 1e-5 && (mid_uv.1 - 0.5).abs() < 1e-5);
+
+        // Fill: full 400x400 maps directly to 200x100
+        let (fill_px, fill_uv) = local_point_to_image_coords(
+            Point::new(100.0, 100.0),
+            bounds,
+            200,
+            100,
+            ImageFit::Fill,
+            false,
+        )
+        .expect("fill");
+        assert!((fill_px.0 - 50.0).abs() < 1e-4 && (fill_px.1 - 25.0).abs() < 1e-4);
+        assert!((fill_uv.0 - 0.25).abs() < 1e-5 && (fill_uv.1 - 0.25).abs() < 1e-5);
+
+        // Cover: 200x100 scaled to 800x400 centered at x = -200..600 -> left edge x=0 maps to u=0.25
+        let (cover_px, cover_uv) = local_point_to_image_coords(
+            Point::new(0.0, 200.0),
+            bounds,
+            200,
+            100,
+            ImageFit::Cover,
+            false,
+        )
+        .expect("cover");
+        assert!((cover_px.0 - 50.0).abs() < 1e-4 && (cover_px.1 - 50.0).abs() < 1e-4);
+        assert!((cover_uv.0 - 0.25).abs() < 1e-5 && (cover_uv.1 - 0.5).abs() < 1e-5);
+
+        // ScaleDown: small 200x100 image stays at 200x100 centered at x in [100, 300], y in [150, 250]
+        assert!(
+            local_point_to_image_coords(Point::new(50.0, 200.0), bounds, 200, 100, ImageFit::ScaleDown, false)
+                .is_none()
+        );
+        let (sd_px, sd_uv) = local_point_to_image_coords(
+            Point::new(150.0, 175.0),
+            bounds,
+            200,
+            100,
+            ImageFit::ScaleDown,
+            false,
+        )
+        .expect("scale_down");
+        assert!((sd_px.0 - 50.0).abs() < 1e-4 && (sd_px.1 - 25.0).abs() < 1e-4);
+        assert!((sd_uv.0 - 0.25).abs() < 1e-5 && (sd_uv.1 - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tile_image_overlay_emits_click_box_select_scroll_hover_and_resize() {
+        let handler: ImageEventHandler<'_, ImageEvent> = Rc::new(|ev| ev);
+        let overlay = TileImageOverlay {
+            tile_idx: 2,
+            img_width: 200,
+            img_height: 100,
+            fit: ImageFit::Contain,
+            box_select: true,
+            on_event: Rc::clone(&handler),
+        };
+        let mut state = TileImageOverlayState::default();
+        // 400x400 widget -> 200x100 Contain image occupies x=[0, 400], y=[100, 300]
+        let bounds = Rectangle {
+            x: 10.0,
+            y: 20.0,
+            width: 400.0,
+            height: 400.0,
+        };
+
+        // 1. ViewportResized fires once per size (without capturing)
+        let resize_ev = Event::Window(window::Event::Resized(Size::new(400.0, 400.0)));
+        let action = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &resize_ev,
+            bounds,
+            Cursor::Unavailable,
+        )
+        .expect("initial resize emitted");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(status, Status::Ignored);
+        assert_eq!(
+            msg,
+            Some(ImageEvent::ViewportResized {
+                tile_idx: 2,
+                width: 400,
+                height: 400,
+            })
+        );
+        // Same size does not re-emit
+        assert!(
+            <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+                &overlay,
+                &mut state,
+                &resize_ev,
+                bounds,
+                Cursor::Unavailable,
+            )
+            .is_none()
+        );
+
+        // 2. Hover inside image emits Hover, moving into letterbox emits HoverLeft
+        let center_screen = Point::new(bounds.x + 200.0, bounds.y + 200.0);
+        let action = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: center_screen,
+            }),
+            bounds,
+            Cursor::Available(center_screen),
+        )
+        .expect("hover emitted");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(status, Status::Ignored);
+        assert_eq!(
+            msg,
+            Some(ImageEvent::Hover {
+                tile_idx: 2,
+                pixel: (100.0, 50.0),
+                uv: (0.5, 0.5),
+            })
+        );
+        assert_eq!(
+            <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::mouse_interaction(
+                &overlay,
+                &state,
+                bounds,
+                Cursor::Available(center_screen),
+            ),
+            Interaction::Crosshair
+        );
+
+        let letterbox_screen = Point::new(bounds.x + 200.0, bounds.y + 50.0);
+        let action = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: letterbox_screen,
+            }),
+            bounds,
+            Cursor::Available(letterbox_screen),
+        )
+        .expect("hover left emitted");
+        assert_eq!(
+            action.into_inner().0,
+            Some(ImageEvent::HoverLeft { tile_idx: 2 })
+        );
+        assert_eq!(
+            <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::mouse_interaction(
+                &overlay,
+                &state,
+                bounds,
+                Cursor::Available(letterbox_screen),
+            ),
+            Interaction::Idle
+        );
+
+        // 3. Right click inside image emits Click(Right) and captures
+        let action = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            Cursor::Available(center_screen),
+        )
+        .expect("right click emitted");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            msg,
+            Some(ImageEvent::Click {
+                tile_idx: 2,
+                button: ImageMouseButton::Right,
+                pixel: (100.0, 50.0),
+                uv: (0.5, 0.5),
+                modifiers: keyboard::Modifiers::default(),
+            })
+        );
+
+        // 4. Scroll wheel inside image emits Scroll and captures
+        let action = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: 1.5 },
+            }),
+            bounds,
+            Cursor::Available(center_screen),
+        )
+        .expect("scroll emitted");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            msg,
+            Some(ImageEvent::Scroll {
+                tile_idx: 2,
+                delta_y: 1.5,
+                pixel: (100.0, 50.0),
+                uv: (0.5, 0.5),
+                modifiers: keyboard::Modifiers::default(),
+            })
+        );
+
+        // 5. BoxSelect drag (bottom-right to top-left, extending into top letterbox) normalizes & clamps
+        let drag_start = Point::new(bounds.x + 300.0, bounds.y + 250.0); // pixel (150, 75)
+        let drag_end = Point::new(bounds.x + 100.0, bounds.y + 50.0); // clamped to y=100 -> pixel (50, 0)
+        let press = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(drag_start),
+        )
+        .expect("drag start captured");
+        assert_eq!(press.into_inner().2, Status::Captured);
+
+        let moved = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorMoved { position: drag_end }),
+            bounds,
+            Cursor::Available(drag_end),
+        )
+        .expect("drag move captured");
+        assert_eq!(moved.into_inner().2, Status::Captured);
+
+        let release = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(drag_end),
+        )
+        .expect("box select emitted");
+        let (msg, _, status) = release.into_inner();
+        assert_eq!(status, Status::Captured);
+        assert_eq!(
+            msg,
+            Some(ImageEvent::BoxSelect {
+                tile_idx: 2,
+                start_pixel: (50.0, 0.0),
+                end_pixel: (150.0, 75.0),
+                start_uv: (0.25, 0.0),
+                end_uv: (0.75, 0.75),
+                modifiers: keyboard::Modifiers::default(),
+            })
+        );
+
+        // 6. Short left click with box_select enabled falls back to Click(Left)
+        let _ = <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+            &overlay,
+            &mut state,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            bounds,
+            Cursor::Available(center_screen),
+        );
+        let release_click =
+            <TileImageOverlay<'_, ImageEvent> as canvas::Program<ImageEvent>>::update(
+                &overlay,
+                &mut state,
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                bounds,
+                Cursor::Available(center_screen),
+            )
+            .expect("short click emitted");
+        assert_eq!(
+            release_click.into_inner().0,
+            Some(ImageEvent::Click {
+                tile_idx: 2,
+                button: ImageMouseButton::Left,
+                pixel: (100.0, 50.0),
+                uv: (0.5, 0.5),
+                modifiers: keyboard::Modifiers::default(),
+            })
+        );
+    }
+
+    #[test]
+    fn rgba8_zero_copy_image_updates_and_exports_work() {
+        let initial_bytes = Bytes::from(vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0
+            0, 0, 255, 255, 255, 255, 255, 255, // row 1
+        ]);
+        let initial_ptr = initial_bytes.as_ptr();
+        let img = RawImage::try_new_rgba("RGBA", 2, 2, initial_bytes)
+            .expect("valid 2x2 RGBA8")
+            .with_fit(ImageFit::Fill)
+            .with_padding(0)
+            .with_box_select(true);
+
+        let mut mc = MultiChart::new(vec![img.into(), SingleChart::new("Static").into()]);
+        assert_eq!(
+            mc.image(0).and_then(|i| i.rgba_bytes()).map(|b| b.as_ptr()),
+            Some(initial_ptr)
+        );
+        assert_eq!(mc.image(0).expect("img").to_rgba_bytes().as_ptr(), initial_ptr);
+
+        // Same-size zero-copy RGBA8 update
+        let same_size = Bytes::from([12, 34, 56, 255].repeat(4));
+        let same_ptr = same_size.as_ptr();
+        mc.set_image_rgba_data(0, same_size)
+            .expect("set RGBA8 data");
+        assert_eq!(
+            mc.image(0).and_then(|i| i.rgba_bytes()).map(|b| b.as_ptr()),
+            Some(same_ptr)
+        );
+        assert_eq!(mc.tile_cache_generation(0), Some(1));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+
+        // Resize zero-copy RGBA8 update preserves options
+        let resized = Bytes::from([90, 180, 240, 255].repeat(12));
+        let resized_ptr = resized.as_ptr();
+        mc.replace_image_rgba_data(0, 4, 3, resized)
+            .expect("replace RGBA8 data");
+        let updated = mc.image(0).expect("updated img");
+        assert!(updated.is_rgba());
+        assert_eq!(updated.width(), 4);
+        assert_eq!(updated.height(), 3);
+        assert_eq!(updated.fit(), ImageFit::Fill);
+        assert_eq!(updated.padding(), 0);
+        assert!(updated.box_select());
+        assert_eq!(updated.rgba_bytes().map(|b| b.as_ptr()), Some(resized_ptr));
+        assert_eq!(mc.tile_cache_generation(0), Some(2));
+        assert_eq!(mc.tile_cache_generation(1), Some(0));
+
+        // HTML export cleanly strips alpha and embeds valid RGB8 Base64
+        let html = mc.to_html("RGBA Export");
+        assert!(html.contains(r#""w":4,"h":3,"rgb":""#));
+
+        // Typed errors
+        assert_eq!(
+            mc.set_image_rgba_data(1, Bytes::from(vec![0; 16])),
+            Err(CartesiusError::WrongItemKind {
+                idx: 1,
+                expected: "Image",
+            })
+        );
+        assert_eq!(
+            mc.replace_image_rgba_data(0, 2, 2, Bytes::from(vec![0; 12])),
+            Err(CartesiusError::InvalidImageBuffer {
+                width: 2,
+                height: 2,
+                expected: 16,
+                actual: 12,
+            })
+        );
     }
 }

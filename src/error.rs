@@ -41,7 +41,7 @@ pub enum CartesiusError {
     },
 
     /// Image dimensions are zero or overflow `usize` byte calculations.
-    #[error("invalid RGB image dimensions: {width}x{height}")]
+    #[error("invalid image dimensions: {width}x{height}")]
     InvalidImageDimensions {
         /// Image width in pixels.
         width: u32,
@@ -49,16 +49,16 @@ pub enum CartesiusError {
         height: u32,
     },
 
-    /// The supplied RGB8 pixel buffer length does not match `width * height * 3`.
+    /// The supplied pixel buffer length does not match the expected byte count (`width * height * 3` for RGB8 or `width * height * 4` for RGBA8).
     #[error(
-        "invalid RGB image buffer length for {width}x{height}: expected {expected} bytes, got {actual}"
+        "invalid image buffer length for {width}x{height}: expected {expected} bytes, got {actual}"
     )]
     InvalidImageBuffer {
         /// Image width in pixels.
         width: u32,
         /// Image height in pixels.
         height: u32,
-        /// Expected byte length (`width * height * 3`).
+        /// Expected byte length.
         expected: usize,
         /// Actual byte length supplied.
         actual: usize,

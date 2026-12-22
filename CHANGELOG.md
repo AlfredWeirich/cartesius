@@ -5,6 +5,16 @@ All notable changes to `cartesius` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-22
+
+### Added
+- Interactive `RawImage` tiles, dynamic image resizing, and zero-copy RGBA8 buffers for `iced 0.14` applications:
+  - `RawImage::try_replace(width, height, pixels)` and `MultiChart::replace_image_data(idx, width, height, pixels)` to atomically resize and re-upload RGB8 image buffers while preserving title and display options.
+  - Zero-copy RGBA8 buffer support (`expected_rgba_len`, `RawImage::try_new_rgba`, `RawImage::set_rgba_pixels`, `RawImage::try_replace_rgba`, `RawImage::is_rgba`, `RawImage::rgba_bytes`, `RawImage::to_rgba_bytes`, `RawImage::to_rgb_bytes`, `MultiChart::set_image_rgba_data`, `MultiChart::replace_image_rgba_data`) passing `bytes::Bytes` directly to `iced` and `wgpu` textures via O(1) ref-counted cloning without per-frame RGB→RGBA conversion, while keeping headless SVG/PNG/GIF and HTML exports fully compatible.
+  - `ImageFit` (`Contain`, `Fill`, `Cover`, `ScaleDown`) with `RawImage::with_fit` / `fit`, configurable inner tile padding (`RawImage::with_padding` / `padding`, defaulting to `6`), and optional left-drag box selection (`RawImage::with_box_select` / `box_select`, defaulting to `false`).
+  - `MultiChart::to_element_with_image_events(on_image_event)` emitting typed `ImageEvent` variants (`Click`, `BoxSelect`, `Scroll`, `Hover`, `HoverLeft`, `ViewportResized`) with `ImageMouseButton` (`Left`, `Right`, `Middle`), exact source-pixel and normalized UV `(0.0..=1.0)` coordinates accounting for `ImageFit` scaling/letterboxing, and a lightweight selection-box overlay that never re-uploads GPU textures while dragging.
+- New interactive example `examples/interactive_image.rs` demonstrating box-select zoom, cursor-centered scroll zoom, right-click reset, live hover coordinates, and dynamic buffer resizing on a Mandelbrot image tile.
+
 ## [0.3.6] - 2026-12-21
 
 ### Added

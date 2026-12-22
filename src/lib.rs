@@ -57,8 +57,12 @@
 //! - **Manual grid layout & direct image/vector export:** Override automatic near-square grid sizing
 //!   with [`MultiChart::with_columns`] or [`MultiChart::with_grid`], and export any grid directly to
 //!   SVG, PNG, static GIF, or turntable-animated GIF via [`MultiChart::export`] and [`ExportFormat`].
-//! - **GPU-accelerated images ([`RawImage`]):** Zero-copy `bytes::Bytes` RGBA8 upload with validated
-//!   buffer dimensions via [`RawImage::try_new`] and [`expected_rgb_len`].
+//! - **GPU-accelerated interactive images ([`RawImage`]):** Supports validated RGB8 buffers
+//!   ([`RawImage::try_new`], [`RawImage::try_replace`], [`expected_rgb_len`]) and true zero-copy
+//!   `bytes::Bytes` RGBA8 buffers ([`RawImage::try_new_rgba`], [`RawImage::try_replace_rgba`],
+//!   [`expected_rgba_len`]), configurable [`ImageFit`] and padding, and optional interactive
+//!   pointer / box-select / viewport-resize events via
+//!   [`MultiChart::to_element_with_image_events`] and [`ImageEvent`].
 //! - **Light & dark themes ([`ChartTheme`]):** Built-in [`ChartTheme::light`] and [`ChartTheme::dark`]
 //!   palettes or custom RGB styling across all tile types.
 //!
@@ -213,10 +217,12 @@
 //!
 //! ## Runnable Repository Examples
 //!
-//! All 11 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
+//! All 13 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
 //!
 //! | Command | Highlights |
 //! | :--- | :--- |
+//! | `cargo run --example interactive_image` | Interactive [`RawImage`] viewport via [`MultiChart::to_element_with_image_events`] & [`MultiChart::replace_image_data`]: box-select zoom, scroll zoom, right-click reset, hover coordinates, and dynamic buffer resizing. |
+//! | `cargo run --example textured_surface` | Hardware-accelerated `wgpu` image texture draping (`Surface3D::with_texture`) onto an interactive 3D wave mesh. |
 //! | `cargo run --example simplest` | 6-tile static grid via [`run_static`]: log-log smoothing spline, trig curves, RGB8 gradient image, polynomials, and per-point bubble scatter. |
 //! | `cargo run --example hybrid` | Live `iced` dashboard demonstrating per-tile caching (100 ms random-walk & noise image alongside cached static tiles). |
 //! | `cargo run --example scatter` | Live 2D bubble scatter, random walk, and grayscale noise image updating at 100 ms with cached static siblings. |
@@ -268,15 +274,15 @@ pub use error::CartesiusError;
 // Output file format for `MultiChart::export`.
 pub use export::ExportFormat;
 
-// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8 image data types.
+// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8/RGBA8 image data types.
 pub use model::{
-    Chart3D, ColorMap, GridConfig, GridItem, LegendPosition, Point3D, PointData, RawImage, Series,
-    Series3D, SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis,
-    expected_rgb_len,
+    Chart3D, ColorMap, GridConfig, GridItem, ImageFit, LegendPosition, Point3D, PointData,
+    RawImage, Series, Series3D, SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis,
+    expected_rgb_len, expected_rgba_len,
 };
 
-// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D views.
-pub use multi_chart::MultiChart;
+// Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D/image views.
+pub use multi_chart::{ImageEvent, ImageMouseButton, MultiChart};
 
 // Standalone `iced` window launcher for displaying a static (yet mouse-interactive) `MultiChart`.
 pub use runner::run_static;

@@ -450,7 +450,6 @@ fn draw_image_tile<DB: DrawingBackend>(
     // Cap SVG/bitmap grid cells to <= 200x200 samples so vector exports stay fast and compact.
     let grid_w = draw_w.min(img.width()).min(200);
     let grid_h = draw_h.min(img.height()).min(200);
-    let pixels = img.pixels();
     let src_w = img.width() as usize;
     let src_h = img.height() as usize;
 
@@ -462,11 +461,10 @@ fn draw_image_tile<DB: DrawingBackend>(
         let py1 = py1.max(py0 + 1);
         for gx in 0..grid_w {
             let sx = ((gx as usize * src_w) / grid_w as usize).min(src_w - 1);
-            let idx = (sy * src_w + sx) * 3;
-            if idx + 2 >= pixels.len() {
+            let Some([r, g, b]) = img.pixel_rgb(sx, sy) else {
                 continue;
-            }
-            let color = RGBColor(pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+            };
+            let color = RGBColor(r, g, b);
             let px0 = off_x + ((gx * draw_w) / grid_w) as i32;
             let px1 = off_x + (((gx + 1) * draw_w) / grid_w) as i32;
             let px1 = px1.max(px0 + 1);

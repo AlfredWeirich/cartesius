@@ -5,11 +5,14 @@
 //! validated RGB8 buffer lengths in [`RawImage::try_new`], validated axis bounds in
 //! [`SingleChart::try_with_x_range`], and bounded sliding windows in [`Series`] / [`Series3D`]).
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::CartesiusError;
 
@@ -470,19 +473,79 @@ pub fn expected_rgb_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(3)
 }
 
-/// A validated raw RGB8 image buffer displayed inside a [`crate::MultiChart`] tile.
+/// Computes the expected byte length (`width * height * 4`) of an RGBA8 pixel buffer
+/// without risking `u32` multiplication overflow.
 ///
-/// The buffer is guaranteed to contain exactly `width * height * 3` bytes (tightly packed
-/// `R, G, B` triples in row-major order) with non-zero dimensions. When placed into a
-/// [`crate::MultiChart`], `cartesius` converts it once into a zero-copy `bytes::Bytes` RGBA8 GPU
-/// texture handle so redraws require no CPU re-encoding.
+/// Returns `None` if the multiplication overflows `usize`.
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::expected_rgba_len;
+///
+/// assert_eq!(expected_rgba_len(100, 50), Some(20_000));
+/// assert_eq!(expected_rgba_len(u32::MAX, u32::MAX), None);
+/// ```
+#[must_use]
+pub fn expected_rgba_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// Internal pixel storage for [`RawImage`], supporting both compact RGB8 and zero-copy GPU-ready
+/// RGBA8 [`Bytes`] buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PixelBuffer {
+    Rgb8(Vec<u8>),
+    Rgba8(Bytes),
+}
+
+/// Converts a tightly packed RGB8 slice into a tightly packed RGBA8 [`Bytes`] buffer (alpha = 255).
+#[must_use]
+pub(crate) fn rgb8_slice_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
+    let pixel_count = rgb.len() / 3;
+    let mut out = BytesMut::with_capacity(pixel_count * 4);
+    for chunk in rgb.as_chunks::<3>().0 {
+        out.put_u8(chunk[0]);
+        out.put_u8(chunk[1]);
+        out.put_u8(chunk[2]);
+        out.put_u8(255);
+    }
+    out.freeze()
+}
+
+/// Controls how a [`RawImage`] scales to fit its tile area inside [`crate::MultiChart`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFit {
+    /// Scales the image uniformly to fit completely within the tile while preserving aspect ratio (default).
+    #[default]
+    Contain,
+    /// Stretches the image to fill the entire tile area without preserving aspect ratio.
+    Fill,
+    /// Scales the image uniformly to cover the entire tile, cropping overflow while preserving aspect ratio.
+    Cover,
+    /// Displays the image at its native pixel size unless it exceeds the tile, in which case it behaves like [`ImageFit::Contain`].
+    ScaleDown,
+}
+
+/// A validated raw RGB8 or zero-copy RGBA8 image buffer displayed inside a [`crate::MultiChart`] tile.
+///
+/// Images constructed with [`RawImage::try_new`] store tightly packed `R, G, B` triples
+/// (`width * height * 3` bytes) in row-major order. For high-frequency live updates (such as
+/// animations or real-time renderers), [`RawImage::try_new_rgba`] and
+/// [`RawImage::try_replace_rgba`] accept pre-packed RGBA8 [`Bytes`] buffers (`width * height * 4`
+/// bytes) that are uploaded to `iced` and `wgpu` with **zero per-frame RGB→RGBA conversion copy**.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawImage {
     /// Optional caption drawn above the image.
     pub title: String,
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    buffer: PixelBuffer,
+    fit: ImageFit,
+    padding: u16,
+    box_select: bool,
 }
 
 impl RawImage {
@@ -527,8 +590,111 @@ impl RawImage {
             title: title.into(),
             width,
             height,
-            pixels,
+            buffer: PixelBuffer::Rgb8(pixels),
+            fit: ImageFit::Contain,
+            padding: 6,
+            box_select: false,
         })
+    }
+
+    /// Creates a new validated zero-copy RGBA8 image buffer backed by [`Bytes`].
+    ///
+    /// Unlike [`Self::try_new`], the RGBA8 buffer is passed directly into `iced`'s GPU texture
+    /// handle via O(1) reference-counted [`Bytes::clone`] without allocating or converting RGB→RGBA.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytes::Bytes;
+    /// use cartesius::RawImage;
+    ///
+    /// let rgba = Bytes::from(vec![255u8; 4 * 4 * 4]);
+    /// let img = RawImage::try_new_rgba("White 4x4", 4, 4, rgba).expect("valid RGBA8 buffer");
+    /// assert!(img.is_rgba());
+    /// assert_eq!(img.width(), 4);
+    /// assert_eq!(img.height(), 4);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] if `width == 0`, `height == 0`,
+    /// or `width * height * 4` overflows `usize`.
+    /// Returns [`CartesiusError::InvalidImageBuffer`] if `pixels.len() != width * height * 4`.
+    pub fn try_new_rgba(
+        title: impl Into<String>,
+        width: u32,
+        height: u32,
+        pixels: impl Into<Bytes>,
+    ) -> Result<Self, CartesiusError> {
+        if width == 0 || height == 0 {
+            return Err(CartesiusError::InvalidImageDimensions { width, height });
+        }
+        let expected = expected_rgba_len(width, height)
+            .ok_or(CartesiusError::InvalidImageDimensions { width, height })?;
+        let bytes = pixels.into();
+        if bytes.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width,
+                height,
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            title: title.into(),
+            width,
+            height,
+            buffer: PixelBuffer::Rgba8(bytes),
+            fit: ImageFit::Contain,
+            padding: 6,
+            box_select: false,
+        })
+    }
+
+    /// Sets how the image scales within its tile area (defaults to [`ImageFit::Contain`]).
+    #[must_use]
+    pub fn with_fit(mut self, fit: ImageFit) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    /// Returns the configured [`ImageFit`] scaling mode.
+    #[must_use]
+    pub fn fit(&self) -> ImageFit {
+        self.fit
+    }
+
+    /// Sets the inner padding in logical pixels around this image tile (defaults to `6`).
+    ///
+    /// Pass `0` for edge-to-edge rendering (e.g. full-bleed pixel buffers or interactive canvases).
+    #[must_use]
+    pub fn with_padding(mut self, padding: u16) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    /// Returns the configured inner padding in logical pixels.
+    #[must_use]
+    pub fn padding(&self) -> u16 {
+        self.padding
+    }
+
+    /// Enables or disables interactive left-drag box selection when rendered via
+    /// [`crate::MultiChart::to_element_with_image_events`] (defaults to `false`).
+    ///
+    /// When enabled, dragging with the left mouse button draws a selection rectangle over the
+    /// image without re-uploading the GPU texture and emits [`crate::ImageEvent::BoxSelect`] on
+    /// release (or [`crate::ImageEvent::Click`] if the pointer moved less than the drag threshold).
+    #[must_use]
+    pub fn with_box_select(mut self, enabled: bool) -> Self {
+        self.box_select = enabled;
+        self
+    }
+
+    /// Returns whether interactive left-drag box selection is enabled for this image.
+    #[must_use]
+    pub fn box_select(&self) -> bool {
+        self.box_select
     }
 
     /// Returns the image width in pixels.
@@ -543,13 +709,60 @@ impl RawImage {
         self.height
     }
 
-    /// Returns the underlying RGB8 pixel slice.
+    /// Returns the underlying pixel slice (`width * height * 3` bytes for RGB8 images, or
+    /// `width * height * 4` bytes when [`Self::is_rgba`] is `true`).
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        match &self.buffer {
+            PixelBuffer::Rgb8(rgb) => rgb.as_slice(),
+            PixelBuffer::Rgba8(rgba) => rgba.as_ref(),
+        }
     }
 
-    /// Replaces the RGB8 pixel buffer after validating its byte length.
+    /// Returns `true` if this image stores a zero-copy RGBA8 [`Bytes`] buffer rather than RGB8.
+    #[must_use]
+    pub fn is_rgba(&self) -> bool {
+        matches!(self.buffer, PixelBuffer::Rgba8(_))
+    }
+
+    /// Returns a reference to the backing RGBA8 [`Bytes`] buffer if this image is stored as RGBA8.
+    #[must_use]
+    pub fn rgba_bytes(&self) -> Option<&Bytes> {
+        match &self.buffer {
+            PixelBuffer::Rgba8(rgba) => Some(rgba),
+            PixelBuffer::Rgb8(_) => None,
+        }
+    }
+
+    /// Returns an RGBA8 [`Bytes`] buffer ready for GPU upload.
+    ///
+    /// For RGBA8 images this is an O(1) zero-copy [`Bytes::clone`]; for RGB8 images it converts
+    /// each RGB triple into opaque RGBA (`alpha = 255`).
+    #[must_use]
+    pub fn to_rgba_bytes(&self) -> Bytes {
+        match &self.buffer {
+            PixelBuffer::Rgba8(rgba) => rgba.clone(),
+            PixelBuffer::Rgb8(rgb) => rgb8_slice_to_rgba8_bytes(rgb),
+        }
+    }
+
+    /// Returns an RGB8 view of this image (`Cow::Borrowed` for RGB8 images, or strips the alpha
+    /// channel into an owned `Vec<u8>` for RGBA8 images).
+    #[must_use]
+    pub fn to_rgb_bytes(&self) -> Cow<'_, [u8]> {
+        match &self.buffer {
+            PixelBuffer::Rgb8(rgb) => Cow::Borrowed(rgb.as_slice()),
+            PixelBuffer::Rgba8(rgba) => {
+                let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+                for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+                Cow::Owned(rgb)
+            }
+        }
+    }
+
+    /// Replaces the pixel buffer with validated RGB8 data matching the current dimensions.
     ///
     /// # Errors
     ///
@@ -571,26 +784,149 @@ impl RawImage {
                 actual: new_pixels.len(),
             });
         }
-        self.pixels = new_pixels;
+        self.buffer = PixelBuffer::Rgb8(new_pixels);
         Ok(())
+    }
+
+    /// Replaces the pixel buffer with validated zero-copy RGBA8 data matching the current dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] on overflow or
+    /// [`CartesiusError::InvalidImageBuffer`] if `new_pixels.len()` does not match
+    /// `width * height * 4`.
+    pub fn set_rgba_pixels(&mut self, new_pixels: impl Into<Bytes>) -> Result<(), CartesiusError> {
+        let expected = expected_rgba_len(self.width, self.height).ok_or(
+            CartesiusError::InvalidImageDimensions {
+                width: self.width,
+                height: self.height,
+            },
+        )?;
+        let bytes = new_pixels.into();
+        if bytes.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width: self.width,
+                height: self.height,
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        self.buffer = PixelBuffer::Rgba8(bytes);
+        Ok(())
+    }
+
+    /// Atomically replaces the image dimensions and RGB8 pixel buffer after validating both.
+    ///
+    /// Unlike [`Self::set_pixels`], this method supports resizing the underlying buffer (for
+    /// example after a viewport resize) while preserving the title and display options
+    /// (`fit`, `padding`, `box_select`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] if `width == 0`, `height == 0`, or
+    /// `width * height * 3` overflows `usize`.
+    /// Returns [`CartesiusError::InvalidImageBuffer`] if `new_pixels.len() != width * height * 3`.
+    pub fn try_replace(
+        &mut self,
+        width: u32,
+        height: u32,
+        new_pixels: Vec<u8>,
+    ) -> Result<(), CartesiusError> {
+        if width == 0 || height == 0 {
+            return Err(CartesiusError::InvalidImageDimensions { width, height });
+        }
+        let expected = expected_rgb_len(width, height)
+            .ok_or(CartesiusError::InvalidImageDimensions { width, height })?;
+        if new_pixels.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width,
+                height,
+                expected,
+                actual: new_pixels.len(),
+            });
+        }
+        self.width = width;
+        self.height = height;
+        self.buffer = PixelBuffer::Rgb8(new_pixels);
+        Ok(())
+    }
+
+    /// Atomically replaces the image dimensions and zero-copy RGBA8 pixel buffer after validating both.
+    ///
+    /// Preserves the title and display options (`fit`, `padding`, `box_select`) while allowing
+    /// direct zero-copy GPU uploads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidImageDimensions`] if `width == 0`, `height == 0`, or
+    /// `width * height * 4` overflows `usize`.
+    /// Returns [`CartesiusError::InvalidImageBuffer`] if `new_pixels.len() != width * height * 4`.
+    pub fn try_replace_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        new_pixels: impl Into<Bytes>,
+    ) -> Result<(), CartesiusError> {
+        if width == 0 || height == 0 {
+            return Err(CartesiusError::InvalidImageDimensions { width, height });
+        }
+        let expected = expected_rgba_len(width, height)
+            .ok_or(CartesiusError::InvalidImageDimensions { width, height })?;
+        let bytes = new_pixels.into();
+        if bytes.len() != expected {
+            return Err(CartesiusError::InvalidImageBuffer {
+                width,
+                height,
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        self.width = width;
+        self.height = height;
+        self.buffer = PixelBuffer::Rgba8(bytes);
+        Ok(())
+    }
+
+    /// Returns the `[r, g, b]` color at integer pixel coordinates `(px, py)` regardless of storage format.
+    #[must_use]
+    pub(crate) fn pixel_rgb(&self, px: usize, py: usize) -> Option<[u8; 3]> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if px >= w || py >= h {
+            return None;
+        }
+        let pixel_idx = py.checked_mul(w)?.checked_add(px)?;
+        match &self.buffer {
+            PixelBuffer::Rgb8(rgb) => {
+                let idx = pixel_idx.checked_mul(3)?;
+                if idx + 2 < rgb.len() {
+                    Some([rgb[idx], rgb[idx + 1], rgb[idx + 2]])
+                } else {
+                    None
+                }
+            }
+            PixelBuffer::Rgba8(rgba) => {
+                let idx = pixel_idx.checked_mul(4)?;
+                if idx + 2 < rgba.len() {
+                    Some([rgba[idx], rgba[idx + 1], rgba[idx + 2]])
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Nearest-pixel RGB sample at normalized UV coordinates `(u, v)` in `0.0..=1.0`.
     #[must_use]
     pub(crate) fn sample_rgb(&self, u: f32, v: f32) -> [u8; 3] {
-        if self.width == 0 || self.height == 0 || self.pixels.len() < 3 {
+        if self.width == 0 || self.height == 0 {
             return [128, 128, 128];
         }
         let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
         let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
         let px = ((u * (self.width - 1) as f32).round() as usize).min(self.width as usize - 1);
         let py = ((v * (self.height - 1) as f32).round() as usize).min(self.height as usize - 1);
-        let idx = (py * self.width as usize + px) * 3;
-        if idx + 2 < self.pixels.len() {
-            [self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]]
-        } else {
-            [128, 128, 128]
-        }
+        self.pixel_rgb(px, py).unwrap_or([128, 128, 128])
     }
 }
 
@@ -2980,5 +3316,124 @@ mod tests {
         let chart = Chart3D::new("3D").add_surface(s2);
         assert!(chart.has_textured_surface());
         assert!(!Chart3D::new("Plain").has_textured_surface());
+    }
+
+    #[test]
+    fn raw_image_display_options_and_try_replace_work() {
+        let mut img = RawImage::try_new("Buffer", 2, 2, vec![10; 12])
+            .expect("valid 2x2 image");
+        assert_eq!(img.fit(), ImageFit::Contain);
+        assert_eq!(img.padding(), 6);
+        assert!(!img.box_select());
+
+        img = img
+            .with_fit(ImageFit::Fill)
+            .with_padding(0)
+            .with_box_select(true);
+        assert_eq!(img.fit(), ImageFit::Fill);
+        assert_eq!(img.padding(), 0);
+        assert!(img.box_select());
+
+        // Atomic resize to 4x3 preserves title and display options
+        img.try_replace(4, 3, vec![42; 4 * 3 * 3])
+            .expect("valid 4x3 replacement");
+        assert_eq!(img.title, "Buffer");
+        assert_eq!(img.width(), 4);
+        assert_eq!(img.height(), 3);
+        assert_eq!(img.pixels().len(), 36);
+        assert_eq!(img.fit(), ImageFit::Fill);
+        assert_eq!(img.padding(), 0);
+        assert!(img.box_select());
+
+        // Invalid dimensions or buffer lengths leave existing image intact
+        assert_eq!(
+            img.try_replace(0, 3, Vec::new()),
+            Err(CartesiusError::InvalidImageDimensions {
+                width: 0,
+                height: 3,
+            })
+        );
+        assert_eq!(
+            img.try_replace(3, 3, vec![0; 10]),
+            Err(CartesiusError::InvalidImageBuffer {
+                width: 3,
+                height: 3,
+                expected: 27,
+                actual: 10,
+            })
+        );
+        assert_eq!(img.width(), 4);
+        assert_eq!(img.height(), 3);
+        assert_eq!(img.pixels().len(), 36);
+    }
+
+    #[test]
+    fn raw_image_rgba_zero_copy_constructors_and_conversions_work() {
+        assert_eq!(expected_rgba_len(4, 3), Some(48));
+        assert_eq!(expected_rgba_len(u32::MAX, u32::MAX), None);
+
+        let raw = Bytes::from(vec![
+            255, 0, 0, 255, 0, 255, 0, 200, // row 0
+            0, 0, 255, 128, 10, 20, 30, 255, // row 1
+        ]);
+        let ptr = raw.as_ptr();
+        let mut img = RawImage::try_new_rgba("RGBA 2x2", 2, 2, raw)
+            .expect("valid 2x2 RGBA8")
+            .with_fit(ImageFit::Cover)
+            .with_padding(2)
+            .with_box_select(true);
+
+        assert!(img.is_rgba());
+        assert_eq!(img.width(), 2);
+        assert_eq!(img.height(), 2);
+        assert_eq!(img.pixels().len(), 16);
+        // Zero-copy pointer identity on rgba_bytes and to_rgba_bytes
+        assert_eq!(img.rgba_bytes().map(|b| b.as_ptr()), Some(ptr));
+        assert_eq!(img.to_rgba_bytes().as_ptr(), ptr);
+        // Sampling and RGB conversion ignore alpha cleanly
+        assert_eq!(img.sample_rgb(0.0, 0.0), [255, 0, 0]);
+        assert_eq!(img.sample_rgb(1.0, 0.0), [0, 255, 0]);
+        assert_eq!(img.sample_rgb(0.0, 1.0), [0, 0, 255]);
+        assert_eq!(img.sample_rgb(1.0, 1.0), [10, 20, 30]);
+        assert_eq!(
+            img.to_rgb_bytes().as_ref(),
+            &[255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]
+        );
+
+        // Same-size set_rgba_pixels & atomic resize try_replace_rgba
+        let next = Bytes::from([7, 8, 9, 255].repeat(4));
+        img.set_rgba_pixels(next).expect("set_rgba_pixels");
+        assert_eq!(img.sample_rgb(0.5, 0.5), [7, 8, 9]);
+
+        let resized = Bytes::from([100, 110, 120, 255].repeat(6));
+        let resized_ptr = resized.as_ptr();
+        img.try_replace_rgba(3, 2, resized)
+            .expect("try_replace_rgba");
+        assert_eq!(img.width(), 3);
+        assert_eq!(img.height(), 2);
+        assert_eq!(img.fit(), ImageFit::Cover);
+        assert_eq!(img.padding(), 2);
+        assert!(img.box_select());
+        assert_eq!(img.rgba_bytes().map(|b| b.as_ptr()), Some(resized_ptr));
+
+        // Validation errors preserve existing buffer
+        assert_eq!(
+            img.try_replace_rgba(0, 2, Bytes::new()),
+            Err(CartesiusError::InvalidImageDimensions {
+                width: 0,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            img.try_replace_rgba(3, 2, Bytes::from(vec![0; 18])),
+            Err(CartesiusError::InvalidImageBuffer {
+                width: 3,
+                height: 2,
+                expected: 24,
+                actual: 18,
+            })
+        );
+        assert_eq!(img.width(), 3);
+        assert_eq!(img.height(), 2);
     }
 }

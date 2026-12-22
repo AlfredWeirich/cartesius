@@ -502,7 +502,7 @@ impl TexturedSurface3DPipeline {
         self.depth_texture_size = (w, h);
     }
 
-    /// Uploads an RGB8 [`RawImage`] into an `Rgba8UnormSrgb` GPU texture if not already cached.
+    /// Uploads a [`RawImage`] (RGB8 or zero-copy RGBA8) into an `Rgba8UnormSrgb` GPU texture if not already cached.
     fn ensure_texture(
         &mut self,
         device: &wgpu::Device,
@@ -515,12 +515,17 @@ impl TexturedSurface3DPipeline {
         }
         let w = img.width().max(1);
         let h = img.height().max(1);
-        let rgb = img.pixels();
-        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for &[r, g, b] in rgb.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-        rgba.resize((w as usize) * (h as usize) * 4, 255);
+        let expected = (w as usize) * (h as usize) * 4;
+        let rgba_bytes = img.to_rgba_bytes();
+        let fallback;
+        let rgba: &[u8] = if rgba_bytes.len() == expected {
+            rgba_bytes.as_ref()
+        } else {
+            let mut padded = rgba_bytes.to_vec();
+            padded.resize(expected, 255);
+            fallback = padded;
+            &fallback
+        };
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cartesius_surface_3d_albedo"),
@@ -544,7 +549,7 @@ impl TexturedSurface3DPipeline {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &rgba,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 4),

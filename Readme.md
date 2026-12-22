@@ -15,7 +15,7 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 ## Highlights
 
 - **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or GPU texture handle for images), so live updates to one series never force static sibling tiles to redraw.
-- **GPU-accelerated images** – `GridItem::Image` uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required).
+- **GPU-accelerated interactive images** – `GridItem::Image` (`RawImage`) uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required), supports both RGB8 (`try_new`, `try_replace`) and true zero-copy RGBA8 (`try_new_rgba`, `try_replace_rgba`, `MultiChart::replace_image_rgba_data`), configurable `ImageFit` & padding, and optional interactive pointer/box-select/scroll/viewport-resize events via `MultiChart::to_element_with_image_events`.
 - **Interactive depth-sorted 3D charts & GPU-textured surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`), plus hardware-accelerated `wgpu` image texture draping (`Surface3D::with_texture(RawImage)`) with a `Depth32Float` Z-buffer and built-in per-tile mouse drag rotation and scroll-wheel zoom.
 - **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
 - **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
@@ -404,6 +404,33 @@ let hollow = Series::new("Reference", SeriesStyle::scatter_outlined(4));
 let hist = Series::new("Bins", SeriesStyle::bars_with_width(0.8).with_color([251, 140, 0]));
 ```
 
+### 7. Interactive `RawImage` Tiles & Dynamic Resizing
+
+Configure `RawImage` tiles with `with_fit(ImageFit::Contain | Fill | Cover | ScaleDown)`, `with_padding(0)`, and `with_box_select(true)`, then render the grid with `MultiChart::to_element_with_image_events(...)` to receive exact source-pixel and normalized UV `(0.0..=1.0)` coordinates for clicks, rectangular box selections, scroll-wheel zoom, hover tracking, and viewport resizes — and resize the backing RGB8 buffer atomically via `MultiChart::replace_image_data(...)`:
+
+```rust
+use cartesius::{GridItem, ImageEvent, ImageFit, MultiChart, RawImage};
+use iced::Element;
+
+#[derive(Clone, Debug)]
+enum Message {
+    Image(ImageEvent),
+}
+
+fn build_interactive_image(width: u32, height: u32, rgb: Vec<u8>) -> MultiChart {
+    let img = RawImage::try_new("", width, height, rgb)
+        .expect("valid RGB8 buffer")
+        .with_fit(ImageFit::Contain)
+        .with_padding(0)
+        .with_box_select(true);
+    MultiChart::new(vec![GridItem::from(img)])
+}
+
+fn view(grid: &MultiChart) -> Element<'_, Message> {
+    grid.to_element_with_image_events(Message::Image)
+}
+```
+
 ---
 
 ## Running the Examples
@@ -411,6 +438,7 @@ let hist = Series::new("Bins", SeriesStyle::bars_with_width(0.8).with_color([251
 All demos live under `examples/` and can be run directly with Cargo:
 
 ```bash
+cargo run --example interactive_image
 cargo run --example textured_surface
 cargo run --example dual_axis_and_ticks
 cargo run --example surface_and_bars
@@ -442,10 +470,11 @@ cargo run --example scatter3d_rotate
 | `SingleChart` | 2D Cartesian chart with title, axis labels (rotated −90° left Y and +90° right Y2), configurable margins, grid & tick-density controls (`with_grid`, `with_minor_grid`, `with_minor_lines`, `with_x_minor_lines`, `with_y_minor_lines`, `with_x_labels`, `with_y_labels`), linear/log primary & secondary Y axes, custom tick formatters, legend position, linked X-axis groups, and manual or auto-scaled bounds. |
 | `Surface3D` / `ColorMap` | 3D height-field surface mesh (`from_fn`, `try_from_grid`, wireframe, alpha) with built-in colormaps (`Viridis`, `Plasma`, `Turbo`, `Grayscale`) or GPU-accelerated `wgpu` image texture draping (`with_texture`, `with_shared_texture`). |
 | `Chart3D` | Interactive 3D Cartesian chart with camera `pitch`, `yaw`, `scale` (defaults to `0.5`, `0.5`, `0.7`), depth-sorted markers and `Surface3D` meshes, grid & tick-density controls (`with_grid`, `with_minor_grid`, `with_minor_lines`, `with_x_labels`, `with_y_labels`, `with_z_labels`), per-axis `TickFormat`, legend position, and local mouse drag/zoom. |
-| `RawImage` | Validated RGB8 image buffer constructed via `RawImage::try_new`, rendered as a GPU texture. |
+| `RawImage` / `ImageFit` | Validated RGB8 or zero-copy RGBA8 (`bytes::Bytes`) image buffer (`try_new`, `try_new_rgba`, `set_pixels`, `set_rgba_pixels`, `try_replace`, `try_replace_rgba`) with configurable scaling (`ImageFit::{Contain, Fill, Cover, ScaleDown}`), padding (`with_padding`), and optional left-drag box selection (`with_box_select`), rendered as a GPU texture. |
+| `ImageEvent` / `ImageMouseButton` | Typed pointer and viewport events (`Click`, `BoxSelect`, `Scroll`, `Hover`, `HoverLeft`, `ViewportResized`) with exact pixel & UV coordinates emitted via `MultiChart::to_element_with_image_events`. |
 | `GridItem` | Sum type wrapping `SingleChart`, `Chart3D`, or `RawImage`. |
 | `ExportFormat` | Unified export format selector (`Svg`, `Png`, `Gif`, `AnimatedGif { frames, frame_delay_ms }`). |
-| `MultiChart` | Auto- or manually-sized (`with_columns`, `with_grid`) grid widget with per-tile caches, theme support, getters/mutators, 2D/3D camera helpers, HTML/browser export (`to_html`, `save_html`, `show_in_browser`), and vector/raster export (`export`). |
+| `MultiChart` | Auto- or manually-sized (`with_columns`, `with_grid`) grid widget with per-tile caches, theme support, getters/mutators (`replace_image_data`, `update_image`, …), `to_element` / `to_element_with_image_events`, 2D/3D camera helpers, HTML/browser export (`to_html`, `save_html`, `show_in_browser`), and vector/raster export (`export`). |
 | `run_static` | Blocking standalone single-window `iced` launcher (with built-in 2D/3D mouse interaction). |
 | `run_session` / `SessionHandle` | Non-modal multi-window `iced` session runner allowing worker threads to open, update, and close native plot windows concurrently (`SessionWindowId`, `SessionClosedError`). |
 | `CartesiusError` | Typed error enum returned by fallible constructors and mutators. |

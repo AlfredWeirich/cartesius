@@ -755,7 +755,8 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
 
 /// Appends Base64-encoded RGB8 image metadata for a [`RawImage`] tile.
 fn append_image_json(out: &mut String, img: &RawImage) {
-    let b64 = encode_base64(img.pixels());
+    let rgb = img.to_rgb_bytes();
+    let b64 = encode_base64(rgb.as_ref());
     let _ = write!(
         out,
         r#"{{"w":{},"h":{},"rgb":"{b64}"}}"#,

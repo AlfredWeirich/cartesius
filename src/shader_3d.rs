@@ -97,8 +97,8 @@ struct TexturedSurfacePayload {
     /// Stable cache key derived from the surface geometry + texture identity.
     mesh_key: u64,
     /// Stable cache key derived from the [`RawImage`] pointer & dimensions.
-    tex_key: usize,
-    /// Shared RGB8 texture image.
+    tex_key: u64,
+    /// Shared RGB8/RGBA8 texture image.
     texture: Arc<RawImage>,
     /// Surface opacity (`0.05..=1.0`).
     alpha: f32,
@@ -204,25 +204,10 @@ fn build_surface_mesh(surface: &Surface3D) -> Option<SurfaceMeshData> {
     })
 }
 
-/// Computes a lightweight fingerprint for a [`Surface3D`] mesh + texture pair.
-fn surface_mesh_key(surface: &Surface3D, tex: &Arc<RawImage>) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    mix(&mut h, surface.x_coords().len() as u64);
-    mix(&mut h, surface.y_coords().len() as u64);
-    mix(&mut h, surface.z_values().len() as u64);
-    if let Some(&first_z) = surface.z_values().first() {
-        mix(&mut h, u64::from(first_z.to_bits()));
-    }
-    if let Some(&last_z) = surface.z_values().last() {
-        mix(&mut h, u64::from(last_z.to_bits()));
-    }
-    mix(&mut h, Arc::as_ptr(tex) as usize as u64);
-    h
-}
+/// Maximum cached GPU meshes / textures retained before evicting stale entries from prior frames.
+const MAX_GPU_CACHE_ENTRIES: usize = 32;
+/// Maximum retained prepared primitive draw lists before evicting entries from prior frames.
+const MAX_PREPARED_ENTRIES: usize = 64;
 
 /// `iced::widget::shader::Program` layered between `Tile3DView` (axes/grid/title) and
 /// `Tile3DOverlay` (mouse interaction) to draw GPU-textured [`Surface3D`] meshes.
@@ -266,8 +251,8 @@ where
                 && let Some(mesh) = build_surface_mesh(surface)
             {
                 surfaces.push(TexturedSurfacePayload {
-                    mesh_key: surface_mesh_key(surface, tex),
-                    tex_key: Arc::as_ptr(tex) as usize,
+                    mesh_key: surface.surface_id(),
+                    tex_key: tex.content_id(),
                     texture: Arc::clone(tex),
                     alpha: surface.alpha() as f32,
                     vertex_bytes: mesh.vertex_bytes,
@@ -303,17 +288,19 @@ struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    last_used_seq: u64,
 }
 
 /// Cached GPU texture bind group for a single [`RawImage`].
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
+    last_used_seq: u64,
 }
 
 /// Prepared draw call ready for `Primitive::render`.
 struct PreparedDraw {
     mesh_key: u64,
-    tex_key: usize,
+    tex_key: u64,
     uniform_bind_group: wgpu::BindGroup,
     viewport_phys: [f32; 4],
 }
@@ -326,9 +313,10 @@ pub(crate) struct TexturedSurface3DPipeline {
     sampler: wgpu::Sampler,
     depth_texture_size: (u32, u32),
     depth_view: Option<wgpu::TextureView>,
+    prepare_seq: u64,
     meshes: HashMap<u64, GpuMesh>,
-    textures: HashMap<usize, GpuTexture>,
-    prepared: HashMap<usize, Vec<PreparedDraw>>,
+    textures: HashMap<u64, GpuTexture>,
+    prepared: HashMap<usize, (u64, Vec<PreparedDraw>)>,
 }
 
 impl shader::Pipeline for TexturedSurface3DPipeline {
@@ -465,6 +453,7 @@ impl shader::Pipeline for TexturedSurface3DPipeline {
             sampler,
             depth_texture_size: (0, 0),
             depth_view: None,
+            prepare_seq: 0,
             meshes: HashMap::new(),
             textures: HashMap::new(),
             prepared: HashMap::new(),
@@ -473,10 +462,43 @@ impl shader::Pipeline for TexturedSurface3DPipeline {
 
     fn trim(&mut self) {
         self.prepared.clear();
+        self.evict_stale_gpu_entries();
     }
 }
 
+/// Evicts the oldest entries (smallest `last_used_seq`) from `map` when it exceeds `max_entries`,
+/// always preserving entries touched at `current_seq`.
+fn evict_oldest_by_seq<V>(
+    map: &mut HashMap<u64, V>,
+    max_entries: usize,
+    current_seq: u64,
+    seq_of: impl Fn(&V) -> u64,
+) {
+    if map.len() <= max_entries {
+        return;
+    }
+    let keep = (max_entries / 2).max(1);
+    let mut seqs: Vec<u64> = map.values().map(&seq_of).collect();
+    seqs.sort_unstable();
+    let cutoff_idx = seqs.len().saturating_sub(keep);
+    let cutoff = seqs[cutoff_idx];
+    map.retain(|_, v| {
+        let s = seq_of(v);
+        s >= current_seq || s >= cutoff
+    });
+}
+
 impl TexturedSurface3DPipeline {
+    /// Trims cached GPU meshes and textures when their counts exceed [`MAX_GPU_CACHE_ENTRIES`].
+    fn evict_stale_gpu_entries(&mut self) {
+        let seq = self.prepare_seq;
+        evict_oldest_by_seq(&mut self.meshes, MAX_GPU_CACHE_ENTRIES, seq, |m| {
+            m.last_used_seq
+        });
+        evict_oldest_by_seq(&mut self.textures, MAX_GPU_CACHE_ENTRIES, seq, |t| {
+            t.last_used_seq
+        });
+    }
     /// Ensures the shared `Depth32Float` depth buffer matches the physical render target size.
     fn ensure_depth_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let w = width.max(1);
@@ -507,10 +529,12 @@ impl TexturedSurface3DPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        tex_key: usize,
+        tex_key: u64,
         img: &RawImage,
+        seq: u64,
     ) {
-        if self.textures.contains_key(&tex_key) {
+        if let Some(existing) = self.textures.get_mut(&tex_key) {
+            existing.last_used_seq = seq;
             return;
         }
         let w = img.width().max(1);
@@ -577,7 +601,13 @@ impl TexturedSurface3DPipeline {
                 },
             ],
         });
-        self.textures.insert(tex_key, GpuTexture { bind_group });
+        self.textures.insert(
+            tex_key,
+            GpuTexture {
+                bind_group,
+                last_used_seq: seq,
+            },
+        );
     }
 }
 
@@ -726,11 +756,13 @@ impl shader::Primitive for TexturedSurface3DPrimitive {
             self.camera,
         );
 
+        pipeline.prepare_seq = pipeline.prepare_seq.saturating_add(1);
+        let seq = pipeline.prepare_seq;
         let prim_key = (self as *const Self) as usize;
         let mut draws = Vec::with_capacity(self.surfaces.len());
 
         for surf in &self.surfaces {
-            pipeline.meshes.entry(surf.mesh_key).or_insert_with(|| {
+            let mesh_entry = pipeline.meshes.entry(surf.mesh_key).or_insert_with(|| {
                 let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("cartesius_surface_3d_vb"),
                     contents: &surf.vertex_bytes,
@@ -745,10 +777,12 @@ impl shader::Primitive for TexturedSurface3DPrimitive {
                     vertex_buffer,
                     index_buffer,
                     index_count: surf.index_count,
+                    last_used_seq: seq,
                 }
             });
+            mesh_entry.last_used_seq = seq;
 
-            pipeline.ensure_texture(device, queue, surf.tex_key, &surf.texture);
+            pipeline.ensure_texture(device, queue, surf.tex_key, &surf.texture, seq);
 
             let uniform_bytes = pack_uniforms(&mvp_cols, self.bounds_3d, surf.alpha);
             let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -773,7 +807,11 @@ impl shader::Primitive for TexturedSurface3DPrimitive {
             });
         }
 
-        pipeline.prepared.insert(prim_key, draws);
+        if pipeline.prepared.len() > MAX_PREPARED_ENTRIES {
+            pipeline.prepared.retain(|_, (s, _)| *s >= seq);
+        }
+        pipeline.prepared.insert(prim_key, (seq, draws));
+        pipeline.evict_stale_gpu_entries();
     }
 
     fn render(
@@ -784,7 +822,7 @@ impl shader::Primitive for TexturedSurface3DPrimitive {
         clip_bounds: &Rectangle<u32>,
     ) {
         let prim_key = (self as *const Self) as usize;
-        let Some(draws) = pipeline.prepared.get(&prim_key) else {
+        let Some((_, draws)) = pipeline.prepared.get(&prim_key) else {
             return;
         };
         let Some(depth_view) = &pipeline.depth_view else {
@@ -891,5 +929,31 @@ mod tests {
         }
         let packed = pack_uniforms(&m, ((-1.0, 1.0), (-1.0, 1.0), (-0.5, 0.5)), 0.9);
         assert_eq!(packed.len(), 112);
+    }
+
+    #[test]
+    fn evict_oldest_by_seq_bounds_cache_and_preserves_current_frame() {
+        let mut cache: HashMap<u64, u64> = (1..=40).map(|i| (i, i)).collect();
+        evict_oldest_by_seq(&mut cache, 8, 40, |&seq| seq);
+        assert!(cache.len() <= 8);
+        assert!(cache.contains_key(&40));
+        assert!(cache.contains_key(&39));
+        assert!(!cache.contains_key(&1));
+    }
+
+    #[test]
+    fn textured_surface_keys_never_collide_after_drop_and_reallocation() {
+        let mut seen_tex = std::collections::HashSet::new();
+        let mut seen_mesh = std::collections::HashSet::new();
+
+        for i in 0..64_u8 {
+            let img = RawImage::try_new("Frame", 2, 2, vec![i; 12]).expect("img");
+            let surf = Surface3D::from_fn("S", (-1.0, 1.0), (-1.0, 1.0), 3, 3, |x, y| x + y)
+                .with_texture(img);
+            let tex = surf.texture().expect("tex");
+            assert!(seen_tex.insert(tex.content_id()));
+            assert!(seen_mesh.insert(surf.surface_id()));
+            // `surf` and its `Arc<RawImage>` drop here, inviting allocator address reuse on the next iteration.
+        }
     }
 }

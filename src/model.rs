@@ -11,10 +11,27 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::error::CartesiusError;
+
+/// Monotonic unique ID generator for [`RawImage`] pixel contents (prevents GPU cache ABA collisions).
+static NEXT_IMAGE_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic unique ID generator for [`Surface3D`] geometry grids (prevents GPU mesh cache collisions).
+static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_image_content_id() -> u64 {
+    NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn next_surface_id() -> u64 {
+    NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Formats an `f32` value concisely using adaptive decimal or scientific notation.
 ///
@@ -536,7 +553,7 @@ pub enum ImageFit {
 /// animations or real-time renderers), [`RawImage::try_new_rgba`] and
 /// [`RawImage::try_replace_rgba`] accept pre-packed RGBA8 [`Bytes`] buffers (`width * height * 4`
 /// bytes) that are uploaded to `iced` and `wgpu` with **zero per-frame RGB→RGBA conversion copy**.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RawImage {
     /// Optional caption drawn above the image.
     pub title: String,
@@ -546,7 +563,22 @@ pub struct RawImage {
     fit: ImageFit,
     padding: u16,
     box_select: bool,
+    content_id: u64,
 }
+
+impl PartialEq for RawImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.width == other.width
+            && self.height == other.height
+            && self.buffer == other.buffer
+            && self.fit == other.fit
+            && self.padding == other.padding
+            && self.box_select == other.box_select
+    }
+}
+
+impl Eq for RawImage {}
 
 impl RawImage {
     /// Creates a new validated RGB8 image buffer.
@@ -594,6 +626,7 @@ impl RawImage {
             fit: ImageFit::Contain,
             padding: 6,
             box_select: false,
+            content_id: next_image_content_id(),
         })
     }
 
@@ -648,6 +681,7 @@ impl RawImage {
             fit: ImageFit::Contain,
             padding: 6,
             box_select: false,
+            content_id: next_image_content_id(),
         })
     }
 
@@ -762,6 +796,12 @@ impl RawImage {
         }
     }
 
+    /// Returns the monotonic content identifier used for ABA-safe GPU texture caching.
+    #[must_use]
+    pub(crate) fn content_id(&self) -> u64 {
+        self.content_id
+    }
+
     /// Replaces the pixel buffer with validated RGB8 data matching the current dimensions.
     ///
     /// # Errors
@@ -785,6 +825,7 @@ impl RawImage {
             });
         }
         self.buffer = PixelBuffer::Rgb8(new_pixels);
+        self.content_id = next_image_content_id();
         Ok(())
     }
 
@@ -812,6 +853,7 @@ impl RawImage {
             });
         }
         self.buffer = PixelBuffer::Rgba8(bytes);
+        self.content_id = next_image_content_id();
         Ok(())
     }
 
@@ -848,6 +890,7 @@ impl RawImage {
         self.width = width;
         self.height = height;
         self.buffer = PixelBuffer::Rgb8(new_pixels);
+        self.content_id = next_image_content_id();
         Ok(())
     }
 
@@ -884,6 +927,7 @@ impl RawImage {
         self.width = width;
         self.height = height;
         self.buffer = PixelBuffer::Rgba8(bytes);
+        self.content_id = next_image_content_id();
         Ok(())
     }
 
@@ -2355,7 +2399,7 @@ fn validate_axis_range(min: f32, max: f32, is_log: bool) -> Result<(), Cartesius
 ///
 /// Use [`Surface3D::from_fn`] for analytical functions or [`Surface3D::try_from_grid`] for
 /// precomputed row-major height matrices (`z[iy * nx + ix]`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Surface3D {
     /// Optional legend label (empty labels are omitted from the legend).
     pub label: String,
@@ -2366,6 +2410,20 @@ pub struct Surface3D {
     wireframe: bool,
     alpha: f64,
     texture: Option<Arc<RawImage>>,
+    surface_id: u64,
+}
+
+impl PartialEq for Surface3D {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+            && self.x_coords == other.x_coords
+            && self.y_coords == other.y_coords
+            && self.z_values == other.z_values
+            && self.colormap == other.colormap
+            && self.wireframe == other.wireframe
+            && self.alpha == other.alpha
+            && self.texture == other.texture
+    }
 }
 
 impl Surface3D {
@@ -2399,6 +2457,7 @@ impl Surface3D {
                 wireframe: true,
                 alpha: 0.9,
                 texture: None,
+                surface_id: next_surface_id(),
             };
         }
 
@@ -2424,6 +2483,7 @@ impl Surface3D {
             wireframe: true,
             alpha: 0.9,
             texture: None,
+            surface_id: next_surface_id(),
         }
     }
 
@@ -2457,6 +2517,7 @@ impl Surface3D {
             wireframe: true,
             alpha: 0.9,
             texture: None,
+            surface_id: next_surface_id(),
         })
     }
 
@@ -2544,6 +2605,12 @@ impl Surface3D {
     #[must_use]
     pub fn texture(&self) -> Option<&Arc<RawImage>> {
         self.texture.as_ref()
+    }
+
+    /// Returns the monotonic geometry identifier used for ABA-safe GPU mesh caching.
+    #[must_use]
+    pub(crate) fn surface_id(&self) -> u64 {
+        self.surface_id
     }
 }
 
@@ -3435,5 +3502,31 @@ mod tests {
         );
         assert_eq!(img.width(), 3);
         assert_eq!(img.height(), 2);
+    }
+
+    #[test]
+    fn raw_image_and_surface3d_monotonic_ids_prevent_aba_while_preserving_equality() {
+        let mut img1 = RawImage::try_new("A", 2, 2, vec![1; 12]).expect("img1");
+        let img2 = RawImage::try_new("A", 2, 2, vec![1; 12]).expect("img2");
+        assert_eq!(img1, img2);
+        assert_ne!(img1.content_id(), img2.content_id());
+
+        let id_before = img1.content_id();
+        let cloned = img1.clone();
+        assert_eq!(cloned.content_id(), id_before);
+
+        img1.set_pixels(vec![2; 12]).expect("set_pixels");
+        let id_after_set = img1.content_id();
+        assert!(id_after_set > id_before);
+
+        img1.try_replace_rgba(2, 2, Bytes::from([3, 4, 5, 255].repeat(4)))
+            .expect("try_replace_rgba");
+        assert!(img1.content_id() > id_after_set);
+
+        let s1 = Surface3D::from_fn("S", (0.0, 1.0), (0.0, 1.0), 3, 3, |x, y| x + y);
+        let s2 = Surface3D::from_fn("S", (0.0, 1.0), (0.0, 1.0), 3, 3, |x, y| x + y);
+        assert_eq!(s1, s2);
+        assert_ne!(s1.surface_id(), s2.surface_id());
+        assert_eq!(s1.clone().surface_id(), s1.surface_id());
     }
 }

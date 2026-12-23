@@ -5,6 +5,13 @@ All notable changes to `cartesius` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-12-23
+
+### Fixed
+- Fixed GPU texture and 3D mesh cache desynchronization (allocator pointer ABA collisions) in `shader_3d` when dynamically replacing `Chart3D` / `Surface3D::with_texture` tiles:
+  - `RawImage` and `Surface3D` now carry monotonic `AtomicU64` cache identifiers (`content_id` / `surface_id`, ignored by `PartialEq` and preserved across `Clone`) instead of raw `Arc::as_ptr` addresses or partial endpoint hashes.
+  - Added bounded LRU-style eviction to `TexturedSurface3DPipeline` (`meshes`, `textures`, and `prepared` draw lists) so rapid live updates and zooms cannot leak GPU memory.
+
 ## [0.3.8] - 2026-12-22
 
 ### Added

@@ -263,6 +263,8 @@ mod runner;
 mod session;
 /// Hardware-accelerated `wgpu` 3D textured surface shader for `iced 0.14`.
 mod shader_3d;
+/// Synchronous, flicker-free `wgpu` 2D `RawImage` shader for `iced 0.14`.
+mod shader_image;
 /// Configurable light, dark, and custom RGB color themes.
 mod theme;
 

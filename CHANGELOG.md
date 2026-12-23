@@ -5,6 +5,14 @@ All notable changes to `cartesius` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.10] - 2026-12-23
+
+### Fixed
+- Eliminated blank-frame flicker on rapid or high-resolution (>2 MB) `RawImage` updates (`set_image_data`, `replace_image_data`, `set_image_rgba_data`, `replace_image_rgba_data`):
+  - Replaced `iced::widget::image` (whose `iced_wgpu` raster cache offloads textures >= 2 MB to an async worker thread and skips rendering for one frame during upload) with a dedicated synchronous 2D `wgpu` textured-quad shader (`src/shader_image.rs`).
+  - Uploads RGBA8 buffers synchronously in `prepare()` right before `render()` and reuses the existing per-tile `wgpu::Texture` in-place via `queue.write_texture(...)` whenever dimensions remain unchanged (zero GPU texture allocation churn during 30–60 FPS animations).
+  - Automatically matches the render target's sRGB/linear color space (`Rgba8UnormSrgb` vs `Rgba8Unorm`), supports all `ImageFit` modes (`Contain`, `Fill`, `Cover`, `ScaleDown`) with exact pixel alignment to `TileImageOverlay`, and bounds GPU cache memory with LRU eviction.
+
 ## [0.3.9] - 2026-12-23
 
 ### Fixed

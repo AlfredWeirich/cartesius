@@ -14,8 +14,8 @@ in an automatic near-square grid that embeds directly into any `iced` view. The 
 
 ## Highlights
 
-- **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or GPU texture handle for images), so live updates to one series never force static sibling tiles to redraw.
-- **GPU-accelerated interactive images** – `GridItem::Image` (`RawImage`) uploads zero-copy `bytes::Bytes` RGBA8 handles directly via `iced::widget::image` (no `image` codec dependency required), supports both RGB8 (`try_new`, `try_replace`) and true zero-copy RGBA8 (`try_new_rgba`, `try_replace_rgba`, `MultiChart::replace_image_rgba_data`), configurable `ImageFit` & padding, and optional interactive pointer/box-select/scroll/viewport-resize events via `MultiChart::to_element_with_image_events`.
+- **Per-tile caching** – every tile in a `MultiChart` owns its own `iced::widget::canvas::Cache` (or reusable GPU texture slot for images), so live updates to one series never force static sibling tiles to redraw.
+- **Flicker-free GPU-accelerated interactive images** – `GridItem::Image` (`RawImage`) renders via a synchronous `wgpu` 2D textured-quad shader (`iced::widget::shader`) that uploads zero-copy `bytes::Bytes` RGBA8 frames directly before drawing and reuses the existing `wgpu::Texture` in-place via `queue.write_texture` (zero blank-frame flicker even for >2 MB / 4K animations, no `image` codec dependency required); supports both RGB8 (`try_new`, `try_replace`) and true zero-copy RGBA8 (`try_new_rgba`, `try_replace_rgba`, `MultiChart::replace_image_rgba_data`), configurable `ImageFit` & padding, and optional interactive pointer/box-select/scroll/viewport-resize events via `MultiChart::to_element_with_image_events`.
 - **Interactive depth-sorted 3D charts & GPU-textured surfaces** – back-to-front painter's sorting for 3D scatter plots, 3D lines, and Z-colormapped height-field meshes (`Surface3D` with `ColorMap::{Viridis, Plasma, Turbo, Grayscale}`), plus hardware-accelerated `wgpu` image texture draping (`Surface3D::with_texture(RawImage)`) with a `Depth32Float` Z-buffer and built-in per-tile mouse drag rotation and scroll-wheel zoom.
 - **Bar charts & histograms** – `SeriesStyle::Bars { bar_width, color }` and `Series::histogram(...)` with auto-inferred bar widths, linear `0.0` baseline anchoring, and optional `±σ` vertical error bars.
 - **Manual grid layout & legend positioning** – override the near-square grid via `MultiChart::with_columns(cols)` / `with_grid(rows, cols)` and place or hide legends per chart with `LegendPosition::{UpperLeft, UpperRight, LowerLeft, LowerRight, Hidden}`.
@@ -406,7 +406,7 @@ let hist = Series::new("Bins", SeriesStyle::bars_with_width(0.8).with_color([251
 
 ### 7. Interactive `RawImage` Tiles & Dynamic Resizing
 
-Configure `RawImage` tiles with `with_fit(ImageFit::Contain | Fill | Cover | ScaleDown)`, `with_padding(0)`, and `with_box_select(true)`, then render the grid with `MultiChart::to_element_with_image_events(...)` to receive exact source-pixel and normalized UV `(0.0..=1.0)` coordinates for clicks, rectangular box selections, scroll-wheel zoom, hover tracking, and viewport resizes — and resize the backing RGB8 buffer atomically via `MultiChart::replace_image_data(...)`:
+Configure `RawImage` tiles with `with_fit(ImageFit::Contain | Fill | Cover | ScaleDown)`, `with_padding(0)`, and `with_box_select(true)`, then render the grid with `MultiChart::to_element_with_image_events(...)` to receive exact source-pixel and normalized UV `(0.0..=1.0)` coordinates for clicks, rectangular box selections, scroll-wheel zoom, hover tracking, and viewport resizes — and update or resize the backing RGB8/RGBA8 buffer atomically via `MultiChart::replace_image_data(...)` / `replace_image_rgba_data(...)` with flicker-free synchronous GPU texture reuse:
 
 ```rust
 use cartesius::{GridItem, ImageEvent, ImageFit, MultiChart, RawImage};

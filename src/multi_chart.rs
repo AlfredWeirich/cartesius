@@ -12,8 +12,9 @@
 //!   underneath a transparent `Tile3DOverlay` canvas program that captures mouse rotation,
 //!   screen-space panning, world-space scroll zooming, and double-click resets and requests
 //!   immediate reactive redraws in `iced 0.14`.
-//! - **Image tiles ([`GridItem::Image`]):** Uploaded once as zero-copy `bytes::Bytes` RGBA8 GPU
-//!   texture handles and displayed via `iced::widget::image`.
+//! - **Image tiles ([`GridItem::Image`]):** Rendered synchronously via a dedicated 2D `wgpu`
+//!   textured-quad shader (`shader_image`) with zero-copy `bytes::Bytes` RGBA8 pixel caches and
+//!   in-place GPU texture reuse (zero flicker on >2 MB / high-FPS frame updates).
 
 use std::cell::Cell;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -28,8 +29,8 @@ use iced::event::Status;
 use iced::keyboard;
 use iced::mouse::{self, Cursor, Interaction, ScrollDelta};
 use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry, Path, Stroke};
-use iced::widget::{Column, Row, Space, Stack, container, image as iced_image, shader, text};
-use iced::{Alignment, Background, Color, ContentFit, Element, Length, Point, Rectangle, Size};
+use iced::widget::{Column, Row, Space, Stack, container, shader, text};
+use iced::{Alignment, Background, Color, Element, Length, Point, Rectangle, Size};
 use iced::window;
 use plotters::coord::Shift;
 use plotters::coord::ranged3d::ProjectionMatrixBuilder;
@@ -51,6 +52,7 @@ use crate::render_3d::{
     draw_single_chart_3d_with_options, safe_projection_scale,
 };
 use crate::shader_3d::{PlotArea3DCell, TexturedSurface3DProgram};
+use crate::shader_image::{RawImageShaderProgram, next_tile_gpu_id};
 use crate::theme::ChartTheme;
 
 /// Minimum tile width/height in pixels below which chart rendering is skipped to avoid degenerate layouts.
@@ -85,12 +87,22 @@ pub(crate) fn rgb8_to_rgba8_bytes(rgb: &[u8]) -> Bytes {
     crate::model::rgb8_slice_to_rgba8_bytes(rgb)
 }
 
-/// Builds an `iced` RGBA8 GPU texture handle from a [`RawImage`].
-///
-/// For RGBA8 images created via [`RawImage::try_new_rgba`] / [`RawImage::try_replace_rgba`],
-/// this reuses the backing [`Bytes`] buffer with O(1) zero-copy reference counting.
-fn build_image_handle(img: &RawImage) -> iced_image::Handle {
-    iced_image::Handle::from_rgba(img.width(), img.height(), img.to_rgba_bytes())
+/// Cached RGBA8 buffer metadata kept per [`GridItem::Image`] tile for zero-copy O(1) shader views.
+struct CachedImageBytes {
+    content_id: u64,
+    width: u32,
+    height: u32,
+    rgba: Bytes,
+}
+
+/// Extracts cached RGBA8 pixels from a [`RawImage`] (O(1) refcount clone for RGBA8 inputs).
+fn build_image_cache(img: &RawImage) -> CachedImageBytes {
+    CachedImageBytes {
+        content_id: img.content_id(),
+        width: img.width(),
+        height: img.height(),
+        rgba: img.to_rgba_bytes(),
+    }
 }
 
 /// Per-tile interactive camera delta accumulated from mouse drag, scroll zoom, and panning.
@@ -120,7 +132,8 @@ struct GridTile {
     cache: Cache,
     redraw_count: Cell<usize>,
     cache_generation: Cell<u64>,
-    image_handle: Option<iced_image::Handle>,
+    tile_gpu_id: u64,
+    image_cache: Option<CachedImageBytes>,
     view_2d: Cell<View2DTransform>,
     hover_2d: Cell<Option<Hover2D>>,
     camera_delta: Cell<Interactive3DDelta>,
@@ -141,10 +154,10 @@ impl fmt::Debug for GridTile {
 }
 
 impl GridTile {
-    /// Wraps a [`GridItem`] in a new tile with a fresh canvas cache and optional GPU image handle.
+    /// Wraps a [`GridItem`] in a new tile with a fresh canvas cache and optional GPU image slot.
     fn new(item: GridItem) -> Self {
-        let image_handle = match &item {
-            GridItem::Image(img) => Some(build_image_handle(img)),
+        let image_cache = match &item {
+            GridItem::Image(img) => Some(build_image_cache(img)),
             GridItem::Chart(_) | GridItem::Chart3D(_) => None,
         };
         Self {
@@ -152,7 +165,8 @@ impl GridTile {
             cache: Cache::default(),
             redraw_count: Cell::new(0),
             cache_generation: Cell::new(0),
-            image_handle,
+            tile_gpu_id: next_tile_gpu_id(),
+            image_cache,
             view_2d: Cell::new(View2DTransform::default()),
             hover_2d: Cell::new(None),
             camera_delta: Cell::new(Interactive3DDelta::default()),
@@ -167,10 +181,10 @@ impl GridTile {
             .set(self.cache_generation.get().saturating_add(1));
     }
 
-    /// Rebuilds the RGBA8 GPU texture handle from the current [`RawImage`] pixels, if applicable.
+    /// Refreshes the cached RGBA8 pixel slice from the current [`RawImage`], if applicable.
     fn refresh_image_handle(&mut self) {
         if let GridItem::Image(img) = &self.item {
-            self.image_handle = Some(build_image_handle(img));
+            self.image_cache = Some(build_image_cache(img));
         }
     }
 
@@ -1185,24 +1199,13 @@ pub enum ImageEvent {
     },
 }
 
-/// Converts [`ImageFit`] to `iced`'s [`ContentFit`].
-#[must_use]
-fn image_content_fit(fit: ImageFit) -> ContentFit {
-    match fit {
-        ImageFit::Contain => ContentFit::Contain,
-        ImageFit::Fill => ContentFit::Fill,
-        ImageFit::Cover => ContentFit::Cover,
-        ImageFit::ScaleDown => ContentFit::ScaleDown,
-    }
-}
-
 /// Computes the rendered destination rectangle of an image (`img_width × img_height`) inside a
 /// widget of size `bounds_size` under `fit`, in widget-local coordinates.
 ///
 /// For [`ImageFit::Cover`], the returned rectangle may extend beyond `0..bounds_size` when
 /// the image is cropped along one axis.
 #[must_use]
-fn rendered_image_rect(
+pub(crate) fn rendered_image_rect(
     bounds_size: Size,
     img_width: u32,
     img_height: u32,
@@ -2724,12 +2727,18 @@ impl MultiChart {
                     );
                 }
 
-                if let Some(handle) = &tile.image_handle {
-                    let image_widget: Element<'a, Message> = iced_image(handle.clone())
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .content_fit(image_content_fit(img.fit()))
-                        .into();
+                if let Some(cached) = &tile.image_cache {
+                    let image_widget: Element<'a, Message> = shader(RawImageShaderProgram {
+                        tile_gpu_id: tile.tile_gpu_id,
+                        content_id: cached.content_id,
+                        width: cached.width,
+                        height: cached.height,
+                        rgba: cached.rgba.clone(),
+                        fit: img.fit(),
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into();
 
                     if let Some(handler) = on_image_event {
                         let overlay: Element<'a, Message> = canvas::Canvas::new(TileImageOverlay {

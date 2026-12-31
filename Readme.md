@@ -4,6 +4,8 @@
 
 ![3D Texture](https://raw.githubusercontent.com/AlfredWeirich/cartesius/master/assets/3D_Texture.png)
 
+![Heatmap](https://raw.githubusercontent.com/AlfredWeirich/cartesius/master/assets/Heatmap.png)
+
 A powerful, cache-friendly **multi-chart grid widget** for Rust built on top of
 [`iced`](https://github.com/iced-rs/iced) (`0.14`) and [`plotters-iced2`](https://crates.io/crates/plotters-iced2).
 

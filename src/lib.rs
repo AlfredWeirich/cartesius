@@ -44,13 +44,20 @@
 //!   - **Custom tick formatters ([`TickFormat`]):** Format 2D (`X`, `Y`, `Y2`) and 3D (`X`, `Y`, `Z`)
 //!     ticks and tooltips with fixed decimals, scientific notation, unit suffixes, SI prefixes,
 //!     percentages, elapsed/UTC timestamps ([`TimeFormat`]), or custom closures.
-//!   - **Rotated Y-axis labels & configurable margins:** Y-axis descriptions are rendered rotated
-//!     −90° directly on the `iced` canvas, and label margins can be tuned per chart with
-//!     [`SingleChart::with_y_label_area_size`], [`SingleChart::with_y2_label_area_size`], and
+//!   - **2D scalar heatmaps, contours & colorbars ([`Heatmap2D`], [`Colorbar`]):** Render
+//!     regular 2D scalar fields (`Heatmap2D::from_fn`, `Heatmap2D::try_from_grid`, or streaming
+//!     waterfall columns via `Heatmap2D::push_column`) via a synchronous `wgpu` 2D shader with
+//!     crisp discrete cells or smooth bilinear interpolation, linear/logarithmic Z scaling,
+//!     Marching-Squares iso-contour lines (`with_contours`, `with_contour_levels`), overlaid 2D
+//!     series, `(x, y, z)` hover tooltips, and a vertical numerical [`Colorbar`].
+//!   - **Rotated Y-axis labels & configurable margins:** Y-axis and colorbar descriptions are
+//!     rendered rotated directly on the `iced` canvas, and label margins can be tuned per chart
+//!     with [`SingleChart::with_y_label_area_size`], [`SingleChart::with_y2_label_area_size`], and
 //!     [`SingleChart::with_x_label_area_size`].
 //! - **Interactive 3D charts ([`Chart3D`]):** Back-to-front painter-sorted 3D scatter plots,
 //!   3D polylines, and Z-colormapped height-field meshes ([`Surface3D`] with [`ColorMap`]
-//!   `Viridis`, `Plasma`, `Turbo`, `Grayscale`) with built-in per-tile mouse interaction (left-drag
+//!   `Viridis`, `Plasma`, `Inferno`, `Cividis`, `Coolwarm`, `Turbo`, `Grayscale` and optional 3D
+//!   [`Colorbar`] via [`Chart3D::with_colorbar`]) with built-in per-tile mouse interaction (left-drag
 //!   to rotate, right/middle/`Shift`+left-drag to pan in camera screen space, scroll wheel to zoom
 //!   with 3D box clipping, double-click to reset), per-axis [`TickFormat`], configurable
 //!   [`LegendPosition`], and programmatic camera controls on [`MultiChart`].
@@ -217,10 +224,12 @@
 //!
 //! ## Runnable Repository Examples
 //!
-//! All 13 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
+//! All 15 runnable demos live in the repository's `examples/` directory and can be launched via Cargo:
 //!
 //! | Command | Highlights |
 //! | :--- | :--- |
+//! | `cargo run --example heatmap_science` | 2×2 scientific 2D heatmap & 2D/3D colorbar showcase: STFT chirp spectrogram + overlaid ridge (`Inferno`), dipole potential + Marching-Squares equipotential contours (`Coolwarm`), discrete `6 × 6` correlation matrix, and 3D `LG₀₁` laser mode (`Cividis`). |
+//! | `cargo run --example live_spectrogram` | ~30 FPS live linked time-domain oscilloscope and scrolling 2D waterfall spectrogram ([`Heatmap2D::push_column`]) with live palette, filter, contour, theme, and HTML snapshot controls. |
 //! | `cargo run --example interactive_image` | Interactive [`RawImage`] viewport via [`MultiChart::to_element_with_image_events`] & [`MultiChart::replace_image_data`]: box-select zoom, scroll zoom, right-click reset, hover coordinates, and dynamic buffer resizing. |
 //! | `cargo run --example textured_surface` | Hardware-accelerated `wgpu` image texture draping (`Surface3D::with_texture`) onto an interactive 3D wave mesh. |
 //! | `cargo run --example simplest` | 6-tile static grid via [`run_static`]: log-log smoothing spline, trig curves, RGB8 gradient image, polynomials, and per-point bubble scatter. |
@@ -263,6 +272,8 @@ mod runner;
 mod session;
 /// Hardware-accelerated `wgpu` 3D textured surface shader for `iced 0.14`.
 mod shader_3d;
+/// Synchronous, flicker-free `wgpu` 2D `Heatmap2D` shader for `iced 0.14`.
+mod shader_heatmap;
 /// Synchronous, flicker-free `wgpu` 2D `RawImage` shader for `iced 0.14`.
 mod shader_image;
 /// Configurable light, dark, and custom RGB color themes.
@@ -276,11 +287,11 @@ pub use error::CartesiusError;
 // Output file format for `MultiChart::export`.
 pub use export::ExportFormat;
 
-// Core 2D/3D chart, series, point, surface, legend, tick-formatting, and raw RGB8/RGBA8 image data types.
+// Core 2D/3D chart, series, point, heatmap, surface, colorbar, legend, tick-formatting, and raw RGB8/RGBA8 image data types.
 pub use model::{
-    Chart3D, ColorMap, GridConfig, GridItem, ImageFit, LegendPosition, Point3D, PointData,
-    RawImage, Series, Series3D, SeriesStyle, SingleChart, Surface3D, TickFormat, TimeFormat, YAxis,
-    expected_rgb_len, expected_rgba_len,
+    Chart3D, ColorMap, Colorbar, GridConfig, GridItem, Heatmap2D, ImageFit, LegendPosition,
+    Point3D, PointData, RawImage, Series, Series3D, SeriesStyle, SingleChart, Surface3D,
+    TickFormat, TimeFormat, YAxis, expected_rgb_len, expected_rgba_len,
 };
 
 // Auto-layout multi-tile grid widget with per-tile caching and interactive 2D/3D/image views.

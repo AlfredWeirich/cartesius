@@ -83,4 +83,17 @@ pub enum CartesiusError {
         /// Upper bound.
         max: f32,
     },
+
+    /// Scalar grid dimensions (`nx × ny`) are zero, overflow `usize`, or do not match the supplied value buffer length.
+    #[error("invalid scalar grid {nx}x{ny}: expected {expected} values, got {actual}")]
+    InvalidGridData {
+        /// Horizontal cell count.
+        nx: usize,
+        /// Vertical cell count.
+        ny: usize,
+        /// Expected number of `f32` values (`nx * ny`, or `0` when dimensions are zero or overflow).
+        expected: usize,
+        /// Actual number of `f32` values supplied.
+        actual: usize,
+    },
 }

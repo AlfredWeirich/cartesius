@@ -23,6 +23,9 @@ static NEXT_IMAGE_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
 /// Monotonic unique ID generator for [`Surface3D`] geometry grids (prevents GPU mesh cache collisions).
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic unique ID generator for [`Heatmap2D`] scalar/color contents (prevents GPU texture cache collisions).
+static NEXT_HEATMAP_ID: AtomicU64 = AtomicU64::new(1);
+
 #[inline]
 fn next_image_content_id() -> u64 {
     NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed)
@@ -31,6 +34,11 @@ fn next_image_content_id() -> u64 {
 #[inline]
 fn next_surface_id() -> u64 {
     NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn next_heatmap_id() -> u64 {
+    NEXT_HEATMAP_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Formats an `f32` value concisely using adaptive decimal or scientific notation.
@@ -1102,7 +1110,7 @@ pub enum LegendPosition {
     Hidden,
 }
 
-/// Perceptual and scientific color maps for scalar height fields such as [`Surface3D`].
+/// Perceptual, diverging, and scientific color maps for scalar fields ([`Heatmap2D`] and [`Surface3D`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorMap {
     /// Perceptually uniform dark-purple → teal → yellow palette (default).
@@ -1110,6 +1118,14 @@ pub enum ColorMap {
     Viridis,
     /// Perceptually uniform indigo → magenta → bright-yellow palette.
     Plasma,
+    /// Perceptually uniform black → deep-violet → fiery-orange → bright-yellow palette
+    /// (ideal for spectrograms, intensity maps, and power spectral densities).
+    Inferno,
+    /// Colorblind-safe perceptually uniform navy → slate-olive → bright-yellow palette.
+    Cividis,
+    /// Diverging scientific blue → neutral light-gray (`t = 0.5`) → crimson-red palette
+    /// (ideal for zero-centered residuals, wave amplitudes, electric potentials, and correlations).
+    Coolwarm,
     /// High-contrast blue → cyan → green → yellow → red scientific palette.
     Turbo,
     /// Monochrome dark → bright luminance ramp.
@@ -1117,17 +1133,10 @@ pub enum ColorMap {
 }
 
 impl ColorMap {
-    /// Samples an `[r, g, b]` color along this colormap for a normalized scalar `t ∈ [0.0, 1.0]`.
-    ///
-    /// Non-finite inputs map to `0.0`; out-of-range inputs are clamped to `0.0..=1.0`.
+    /// Returns the ordered RGB control stops defining this colormap across `t ∈ [0.0, 1.0]`.
     #[must_use]
-    pub fn sample(self, t: f32) -> [u8; 3] {
-        let t = if t.is_finite() {
-            t.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let stops: &[[u8; 3]] = match self {
+    pub(crate) const fn stops(self) -> &'static [[u8; 3]] {
+        match self {
             Self::Viridis => &[
                 [68, 1, 84],
                 [59, 82, 139],
@@ -1142,6 +1151,27 @@ impl ColorMap {
                 [248, 149, 64],
                 [240, 249, 33],
             ],
+            Self::Inferno => &[
+                [0, 0, 4],
+                [87, 16, 110],
+                [188, 55, 84],
+                [249, 142, 9],
+                [252, 255, 164],
+            ],
+            Self::Cividis => &[
+                [0, 32, 77],
+                [65, 77, 107],
+                [124, 123, 120],
+                [188, 175, 111],
+                [253, 234, 69],
+            ],
+            Self::Coolwarm => &[
+                [59, 76, 192],
+                [124, 159, 249],
+                [221, 221, 221],
+                [244, 154, 123],
+                [180, 4, 38],
+            ],
             Self::Turbo => &[
                 [48, 18, 59],
                 [40, 188, 235],
@@ -1150,7 +1180,20 @@ impl ColorMap {
                 [122, 4, 3],
             ],
             Self::Grayscale => &[[20, 20, 20], [135, 135, 135], [245, 245, 245]],
+        }
+    }
+
+    /// Samples an `[r, g, b]` color along this colormap for a normalized scalar `t ∈ [0.0, 1.0]`.
+    ///
+    /// Non-finite inputs map to `0.0`; out-of-range inputs are clamped to `0.0..=1.0`.
+    #[must_use]
+    pub fn sample(self, t: f32) -> [u8; 3] {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
+        let stops = self.stops();
 
         let last = stops.len() - 1;
         let scaled = t * last as f32;
@@ -1162,6 +1205,863 @@ impl ColorMap {
             (f32::from(c0) + (f32::from(c1) - f32::from(c0)) * frac).round() as u8
         };
         [lerp(a[0], b[0]), lerp(a[1], b[1]), lerp(a[2], b[2])]
+    }
+}
+
+/// Configuration for a vertical numerical color scale bar rendered beside a 2D [`Heatmap2D`]
+/// (on [`SingleChart`]) or a 3D [`Surface3D`] (on [`Chart3D`]).
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::{Colorbar, TickFormat};
+///
+/// let cb = Colorbar::labeled("Power")
+///     .with_tick_format(TickFormat::unit_fixed(0, " dB"))
+///     .with_ticks(6);
+/// assert_eq!(cb.label.as_deref(), Some("Power"));
+/// assert_eq!(cb.ticks(), Some(6));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Colorbar {
+    /// Optional description label drawn rotated alongside the colorbar.
+    pub label: Option<String>,
+    tick_format: TickFormat,
+    ticks: Option<usize>,
+}
+
+impl Colorbar {
+    /// Creates a new colorbar configuration with no label and automatic tick formatting.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new colorbar configuration with the given axis description `label`.
+    #[must_use]
+    pub fn labeled(label: impl Into<String>) -> Self {
+        Self {
+            label: Some(label.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the rotated description label displayed beside the colorbar.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Sets the [`TickFormat`] used to format scalar Z ticks along the colorbar.
+    #[must_use]
+    pub fn with_tick_format(mut self, format: TickFormat) -> Self {
+        self.tick_format = format;
+        self
+    }
+
+    /// Updates the colorbar [`TickFormat`] in place.
+    pub fn set_tick_format(&mut self, format: TickFormat) {
+        self.tick_format = format;
+    }
+
+    /// Returns the configured [`TickFormat`] for this colorbar.
+    #[must_use]
+    pub fn tick_format(&self) -> &TickFormat {
+        &self.tick_format
+    }
+
+    /// Sets the target number of major tick labels drawn along the colorbar (clamped to `>= 2` at render time).
+    #[must_use]
+    pub fn with_ticks(mut self, count: usize) -> Self {
+        self.ticks = Some(count);
+        self
+    }
+
+    /// Returns the target number of tick labels along the colorbar, if explicitly set.
+    #[must_use]
+    pub fn ticks(&self) -> Option<usize> {
+        self.ticks
+    }
+}
+
+/// Internal specification of iso-contour levels for a [`Heatmap2D`].
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ContourSpec {
+    /// No contour lines (default).
+    #[default]
+    None,
+    /// `count` evenly spaced interior iso-levels across the resolved Z range.
+    Auto(usize),
+    /// Explicit scalar Z iso-levels.
+    Levels(Vec<f32>),
+}
+
+/// A regular 2D scalar field `z(x, y)` rendered as a color-mapped heatmap inside a [`SingleChart`],
+/// with optional bilinear interpolation, logarithmic color scaling, Marching-Squares iso-contour
+/// lines, `(x, y, z)` hover tooltips, and a vertical [`Colorbar`].
+///
+/// Cells are stored in row-major order (`z_values[iy * nx + ix]`), where `ix ∈ 0..nx` spans
+/// `x_range.0..x_range.1` left-to-right and `iy ∈ 0..ny` spans `y_range.0..y_range.1`
+/// bottom-to-top (standard Cartesian `+Y` upward). Call [`Heatmap2D::flip_y`] if your input matrix
+/// is ordered top-to-bottom like image scanlines.
+///
+/// Non-finite values (`NaN`, `±∞`, or `<= 0.0` when [`Heatmap2D::log_z`] is enabled) are treated
+/// as masked cells and rendered transparently.
+///
+/// # Examples
+///
+/// ```
+/// use cartesius::{ColorMap, Heatmap2D, SingleChart, TickFormat};
+///
+/// let hm = Heatmap2D::from_fn((-2.0, 2.0), (-2.0, 2.0), 64, 64, |x, y| {
+///     (-0.5 * (x * x + y * y)).exp()
+/// })
+/// .with_colormap(ColorMap::Inferno)
+/// .with_interpolate(true)
+/// .with_contours(6);
+///
+/// let chart = SingleChart::new("Gaussian Beam Profile")
+///     .with_heatmap(hm)
+///     .x_label("X (mm)")
+///     .y_label("Y (mm)")
+///     .z_label("Normalized Intensity")
+///     .with_z_tick_format(TickFormat::fixed(2));
+/// assert!(chart.has_colorbar());
+/// ```
+#[derive(Clone, Debug)]
+pub struct Heatmap2D {
+    /// Optional label shown as the header of the 2D hover tooltip when inspecting heatmap cells.
+    pub label: String,
+    x_range: (f32, f32),
+    y_range: (f32, f32),
+    nx: usize,
+    ny: usize,
+    z_values: Vec<f32>,
+    colormap: ColorMap,
+    z_min: Option<f32>,
+    z_max: Option<f32>,
+    log_z: bool,
+    interpolate: bool,
+    alpha: f64,
+    contours: ContourSpec,
+    contour_color: Option<[u8; 3]>,
+    contour_alpha: f64,
+    heatmap_id: u64,
+}
+
+impl PartialEq for Heatmap2D {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+            && self.x_range == other.x_range
+            && self.y_range == other.y_range
+            && self.nx == other.nx
+            && self.ny == other.ny
+            && self.z_values == other.z_values
+            && self.colormap == other.colormap
+            && self.z_min == other.z_min
+            && self.z_max == other.z_max
+            && self.log_z == other.log_z
+            && self.interpolate == other.interpolate
+            && self.alpha == other.alpha
+            && self.contours == other.contours
+            && self.contour_color == other.contour_color
+            && self.contour_alpha == other.contour_alpha
+    }
+}
+
+impl Heatmap2D {
+    /// Samples an analytical function `z = f(x, y)` at `nx × ny` cell centers spanning
+    /// `x_range = (x_min, x_max)` and `y_range = (y_min, y_max)`.
+    ///
+    /// If `nx == 0`, `ny == 0`, or either range is non-finite or inverted (`min >= max`), returns
+    /// an inert empty `Heatmap2D` instead of panicking.
+    #[must_use]
+    pub fn from_fn(
+        x_range: (f32, f32),
+        y_range: (f32, f32),
+        nx: usize,
+        ny: usize,
+        f: impl Fn(f32, f32) -> f32,
+    ) -> Self {
+        let valid_ranges = x_range.0.is_finite()
+            && x_range.1.is_finite()
+            && x_range.0 < x_range.1
+            && y_range.0.is_finite()
+            && y_range.1.is_finite()
+            && y_range.0 < y_range.1;
+        let Some(total) = nx.checked_mul(ny).filter(|&n| n > 0 && valid_ranges) else {
+            return Self {
+                label: String::new(),
+                x_range: (0.0, 1.0),
+                y_range: (0.0, 1.0),
+                nx: 0,
+                ny: 0,
+                z_values: Vec::new(),
+                colormap: ColorMap::default(),
+                z_min: None,
+                z_max: None,
+                log_z: false,
+                interpolate: false,
+                alpha: 1.0,
+                contours: ContourSpec::None,
+                contour_color: None,
+                contour_alpha: 0.55,
+                heatmap_id: next_heatmap_id(),
+            };
+        };
+
+        let dx = (x_range.1 - x_range.0) / nx as f32;
+        let dy = (y_range.1 - y_range.0) / ny as f32;
+        let mut z_values = Vec::with_capacity(total);
+        for iy in 0..ny {
+            let y = y_range.0 + (iy as f32 + 0.5) * dy;
+            for ix in 0..nx {
+                let x = x_range.0 + (ix as f32 + 0.5) * dx;
+                z_values.push(f(x, y));
+            }
+        }
+
+        Self {
+            label: String::new(),
+            x_range,
+            y_range,
+            nx,
+            ny,
+            z_values,
+            colormap: ColorMap::default(),
+            z_min: None,
+            z_max: None,
+            log_z: false,
+            interpolate: false,
+            alpha: 1.0,
+            contours: ContourSpec::None,
+            contour_color: None,
+            contour_alpha: 0.55,
+            heatmap_id: next_heatmap_id(),
+        }
+    }
+
+    /// Creates a validated [`Heatmap2D`] from explicit domain bounds and a row-major `z_values`
+    /// vector of length `nx * ny` (`z_values[iy * nx + ix]`, bottom-to-top).
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CartesiusError::InvalidAxisRange`] if `x_range` or `y_range` is non-finite or `min >= max`.
+    /// - Returns [`CartesiusError::InvalidGridData`] if `nx == 0`, `ny == 0`, `nx * ny` overflows,
+    ///   or `z_values.len() != nx * ny`.
+    pub fn try_from_grid(
+        x_range: (f32, f32),
+        y_range: (f32, f32),
+        nx: usize,
+        ny: usize,
+        z_values: Vec<f32>,
+    ) -> Result<Self, CartesiusError> {
+        validate_axis_range(x_range.0, x_range.1, false)?;
+        validate_axis_range(y_range.0, y_range.1, false)?;
+        if nx == 0 || ny == 0 {
+            return Err(CartesiusError::InvalidGridData {
+                nx,
+                ny,
+                expected: 0,
+                actual: z_values.len(),
+            });
+        }
+        let expected = nx.checked_mul(ny).ok_or(CartesiusError::InvalidGridData {
+            nx,
+            ny,
+            expected: 0,
+            actual: z_values.len(),
+        })?;
+        if z_values.len() != expected {
+            return Err(CartesiusError::InvalidGridData {
+                nx,
+                ny,
+                expected,
+                actual: z_values.len(),
+            });
+        }
+
+        Ok(Self {
+            label: String::new(),
+            x_range,
+            y_range,
+            nx,
+            ny,
+            z_values,
+            colormap: ColorMap::default(),
+            z_min: None,
+            z_max: None,
+            log_z: false,
+            interpolate: false,
+            alpha: 1.0,
+            contours: ContourSpec::None,
+            contour_color: None,
+            contour_alpha: 0.55,
+            heatmap_id: next_heatmap_id(),
+        })
+    }
+
+    /// Reverses the vertical row order (`iy`) in place so top-to-bottom matrix rows (such as
+    /// conventional matrix/image indexing where row `0` is at the top) map to Cartesian
+    /// bottom-to-top coordinates.
+    #[must_use]
+    pub fn flip_y(mut self) -> Self {
+        if self.nx > 0 && self.ny > 1 && self.z_values.len() == self.nx * self.ny {
+            for top in 0..(self.ny / 2) {
+                let bot = self.ny - 1 - top;
+                let (head, tail) = self.z_values.split_at_mut(bot * self.nx);
+                let top_row = &mut head[top * self.nx..(top + 1) * self.nx];
+                let bot_row = &mut tail[..self.nx];
+                top_row.swap_with_slice(bot_row);
+            }
+            self.heatmap_id = next_heatmap_id();
+        }
+        self
+    }
+
+    /// Sets an optional tooltip header label for this heatmap.
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// Sets the [`ColorMap`] used to color scalar values.
+    #[must_use]
+    pub fn with_colormap(mut self, colormap: ColorMap) -> Self {
+        self.colormap = colormap;
+        self.heatmap_id = next_heatmap_id();
+        self
+    }
+
+    /// Updates the [`ColorMap`] in place and invalidates cached GPU texture contents.
+    pub fn set_colormap(&mut self, colormap: ColorMap) {
+        if self.colormap != colormap {
+            self.colormap = colormap;
+            self.heatmap_id = next_heatmap_id();
+        }
+    }
+
+    /// Enables (`true`) or disables (`false`, default) smooth bilinear interpolation between
+    /// adjacent cell centers.
+    ///
+    /// Leave `false` for discrete binned histograms or correlation matrices where crisp cell
+    /// boundaries are desired; set `true` for continuous physical fields and spectrograms.
+    #[must_use]
+    pub fn with_interpolate(mut self, interpolate: bool) -> Self {
+        self.interpolate = interpolate;
+        self
+    }
+
+    /// Updates bilinear interpolation mode in place.
+    pub fn set_interpolate(&mut self, interpolate: bool) {
+        self.interpolate = interpolate;
+    }
+
+    /// Sets the heatmap opacity clamped to `0.05..=1.0` (defaults to `1.0`).
+    #[must_use]
+    pub fn with_alpha(mut self, alpha: f64) -> Self {
+        self.alpha = if alpha.is_finite() {
+            alpha.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        self.heatmap_id = next_heatmap_id();
+        self
+    }
+
+    /// Enables or disables logarithmic (`log10`) color normalization across `[z_min, z_max]`.
+    ///
+    /// When enabled, non-positive values (`z <= 0.0`) are treated as masked/transparent.
+    #[must_use]
+    pub fn with_log_z(mut self, enabled: bool) -> Self {
+        self.log_z = enabled;
+        self.heatmap_id = next_heatmap_id();
+        self
+    }
+
+    /// Sets a validated manual scalar color range `[min, max]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidAxisRange`] if `min >= max` or non-finite, or
+    /// [`CartesiusError::InvalidLogAxisRange`] when [`Self::log_z`] is enabled and `min <= 0.0`.
+    pub fn try_with_z_range(mut self, min: f32, max: f32) -> Result<Self, CartesiusError> {
+        validate_axis_range(min, max, self.log_z)?;
+        self.z_min = Some(min);
+        self.z_max = Some(max);
+        self.heatmap_id = next_heatmap_id();
+        Ok(self)
+    }
+
+    /// Sets a manual scalar color range `[min, max]` when valid (`min < max` and finite, plus
+    /// `min > 0.0` if `log_z` is enabled), ignoring malformed bounds without panicking.
+    #[must_use]
+    pub fn with_z_range(mut self, min: f32, max: f32) -> Self {
+        if validate_axis_range(min, max, self.log_z).is_ok() {
+            self.z_min = Some(min);
+            self.z_max = Some(max);
+            self.heatmap_id = next_heatmap_id();
+        }
+        self
+    }
+
+    /// Clears any manual Z color bounds so color scaling adapts automatically to finite data extrema.
+    pub fn clear_z_range(&mut self) {
+        self.z_min = None;
+        self.z_max = None;
+        self.heatmap_id = next_heatmap_id();
+    }
+
+    /// Configures `levels` evenly spaced Marching-Squares iso-contour lines over the heatmap
+    /// (`0` disables contour lines).
+    #[must_use]
+    pub fn with_contours(mut self, levels: usize) -> Self {
+        self.contours = if levels == 0 {
+            ContourSpec::None
+        } else {
+            ContourSpec::Auto(levels.min(64))
+        };
+        self
+    }
+
+    /// Updates the automatic Marching-Squares iso-contour count in place (`0` disables contours).
+    pub fn set_contours(&mut self, levels: usize) {
+        self.contours = if levels == 0 {
+            ContourSpec::None
+        } else {
+            ContourSpec::Auto(levels.min(64))
+        };
+    }
+
+    /// Configures explicit scalar Z values at which Marching-Squares iso-contour lines are drawn.
+    #[must_use]
+    pub fn with_contour_levels(mut self, levels: impl Into<Vec<f32>>) -> Self {
+        let filtered: Vec<f32> = levels
+            .into()
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .collect();
+        self.contours = if filtered.is_empty() {
+            ContourSpec::None
+        } else {
+            ContourSpec::Levels(filtered)
+        };
+        self
+    }
+
+    /// Overrides the RGB stroke color of iso-contour lines (`None` uses the active theme's foreground).
+    #[must_use]
+    pub fn with_contour_color(mut self, rgb: [u8; 3]) -> Self {
+        self.contour_color = Some(rgb);
+        self
+    }
+
+    /// Sets the stroke opacity (`0.05..=1.0`) of iso-contour lines (defaults to `0.55`).
+    #[must_use]
+    pub fn with_contour_alpha(mut self, alpha: f64) -> Self {
+        self.contour_alpha = if alpha.is_finite() {
+            alpha.clamp(0.05, 1.0)
+        } else {
+            0.55
+        };
+        self
+    }
+
+    /// Replaces all scalar Z values in place while keeping dimensions and options unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidGridData`] if `new_values.len() != self.nx * self.ny` or
+    /// the heatmap is empty.
+    pub fn set_z_values(&mut self, new_values: Vec<f32>) -> Result<(), CartesiusError> {
+        let expected = self.nx.saturating_mul(self.ny);
+        if expected == 0 || new_values.len() != expected {
+            return Err(CartesiusError::InvalidGridData {
+                nx: self.nx,
+                ny: self.ny,
+                expected,
+                actual: new_values.len(),
+            });
+        }
+        self.z_values = new_values;
+        self.heatmap_id = next_heatmap_id();
+        Ok(())
+    }
+
+    /// Shifts all existing columns one slot to the left, appends `column_y_values` (of length `ny`)
+    /// as the rightmost column, and updates `x_range` to `new_x_range` with zero heap allocation.
+    ///
+    /// Ideal for real-time scrolling waterfall spectrograms.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CartesiusError::InvalidAxisRange`] if `new_x_range` is non-finite or `min >= max`.
+    /// - Returns [`CartesiusError::InvalidGridData`] if the heatmap is empty or `column_y_values.len() != ny`.
+    pub fn push_column(
+        &mut self,
+        column_y_values: &[f32],
+        new_x_range: (f32, f32),
+    ) -> Result<(), CartesiusError> {
+        validate_axis_range(new_x_range.0, new_x_range.1, false)?;
+        if self.nx == 0 || self.ny == 0 || column_y_values.len() != self.ny {
+            return Err(CartesiusError::InvalidGridData {
+                nx: 1,
+                ny: self.ny,
+                expected: self.ny,
+                actual: column_y_values.len(),
+            });
+        }
+        for (iy, &val) in column_y_values.iter().enumerate() {
+            let row_start = iy * self.nx;
+            if self.nx > 1 {
+                self.z_values
+                    .copy_within((row_start + 1)..(row_start + self.nx), row_start);
+            }
+            self.z_values[row_start + self.nx - 1] = val;
+        }
+        self.x_range = new_x_range;
+        self.heatmap_id = next_heatmap_id();
+        Ok(())
+    }
+
+    /// Returns `true` if this heatmap has non-empty dimensions and backing values.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nx == 0 || self.ny == 0 || self.z_values.len() < self.nx.saturating_mul(self.ny)
+    }
+
+    /// Returns the horizontal domain `(x_min, x_max)` covered by this heatmap.
+    #[must_use]
+    pub const fn x_range(&self) -> (f32, f32) {
+        self.x_range
+    }
+
+    /// Returns the vertical domain `(y_min, y_max)` covered by this heatmap.
+    #[must_use]
+    pub const fn y_range(&self) -> (f32, f32) {
+        self.y_range
+    }
+
+    /// Returns the horizontal cell count `nx`.
+    #[must_use]
+    pub const fn nx(&self) -> usize {
+        self.nx
+    }
+
+    /// Returns the vertical cell count `ny`.
+    #[must_use]
+    pub const fn ny(&self) -> usize {
+        self.ny
+    }
+
+    /// Returns the row-major scalar Z values (`z[iy * nx + ix]`).
+    #[must_use]
+    pub fn z_values(&self) -> &[f32] {
+        &self.z_values
+    }
+
+    /// Returns the active [`ColorMap`].
+    #[must_use]
+    pub const fn colormap(&self) -> ColorMap {
+        self.colormap
+    }
+
+    /// Returns whether bilinear cell interpolation is enabled.
+    #[must_use]
+    pub const fn interpolate(&self) -> bool {
+        self.interpolate
+    }
+
+    /// Returns the heatmap opacity (`0.05..=1.0`).
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Returns whether logarithmic (`log10`) Z color scaling is enabled.
+    #[must_use]
+    pub const fn log_z(&self) -> bool {
+        self.log_z
+    }
+
+    /// Returns the explicitly configured `(z_min, z_max)` bounds if both are set.
+    #[must_use]
+    pub const fn z_range(&self) -> Option<(f32, f32)> {
+        match (self.z_min, self.z_max) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    /// Returns the optional explicit RGB stroke color for iso-contour lines.
+    #[must_use]
+    pub const fn contour_color(&self) -> Option<[u8; 3]> {
+        self.contour_color
+    }
+
+    /// Returns the stroke opacity (`0.05..=1.0`) for iso-contour lines.
+    #[must_use]
+    pub const fn contour_alpha(&self) -> f64 {
+        self.contour_alpha
+    }
+
+    /// Returns `true` if iso-contour lines are configured.
+    #[must_use]
+    pub fn has_contours(&self) -> bool {
+        !matches!(self.contours, ContourSpec::None) && self.nx >= 2 && self.ny >= 2
+    }
+
+    /// Resolves the concrete scalar Z values at which iso-contour lines should be traced.
+    #[must_use]
+    pub fn resolved_contour_levels(&self, z_range: (f32, f32)) -> Vec<f32> {
+        match &self.contours {
+            ContourSpec::None => Vec::new(),
+            ContourSpec::Levels(levels) => levels
+                .iter()
+                .copied()
+                .filter(|&v| v.is_finite() && (!self.log_z || v > 0.0))
+                .collect(),
+            ContourSpec::Auto(count) => {
+                let n = *count;
+                if n == 0 {
+                    return Vec::new();
+                }
+                let (lo, hi) = z_range;
+                if self.log_z && lo > 0.0 && hi > lo {
+                    let l0 = lo.log10();
+                    let l1 = hi.log10();
+                    (1..=n)
+                        .map(|i| 10_f32.powf(l0 + (l1 - l0) * (i as f32 / (n + 1) as f32)))
+                        .collect()
+                } else if hi > lo {
+                    (1..=n)
+                        .map(|i| lo + (hi - lo) * (i as f32 / (n + 1) as f32))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Resolves finite `(z_min, z_max)` color bounds, combining any manual overrides with the
+    /// finite data extrema (and enforcing `> 0.0` when [`Self::log_z`] is active).
+    #[must_use]
+    pub fn resolved_z_range(&self) -> (f32, f32) {
+        let mut auto_lo = f32::INFINITY;
+        let mut auto_hi = f32::NEG_INFINITY;
+        for &z in &self.z_values {
+            if z.is_finite() && (!self.log_z || z > 0.0) {
+                auto_lo = auto_lo.min(z);
+                auto_hi = auto_hi.max(z);
+            }
+        }
+        let fallback = if self.log_z { (0.1, 10.0) } else { (0.0, 1.0) };
+        if !auto_lo.is_finite() || !auto_hi.is_finite() {
+            (auto_lo, auto_hi) = fallback;
+        }
+
+        let mut lo = self.z_min.unwrap_or(auto_lo);
+        let mut hi = self.z_max.unwrap_or(auto_hi);
+        if !lo.is_finite() || !hi.is_finite() || (self.log_z && (lo <= 0.0 || hi <= 0.0)) {
+            return fallback;
+        }
+        if (hi - lo).abs() < f32::EPSILON {
+            if self.log_z {
+                lo = (lo * 0.5).max(f32::MIN_POSITIVE);
+                hi *= 2.0;
+            } else {
+                lo -= 0.5;
+                hi += 0.5;
+            }
+        } else if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        (lo, hi)
+    }
+
+    /// Maps a scalar `z` value into `[0.0, 1.0]` across `z_range`, returning `None` if `z` is
+    /// masked (`NaN`, `±∞`, or `<= 0.0` when `log_z` is enabled).
+    #[must_use]
+    pub fn normalize_z(&self, z: f32, z_range: (f32, f32)) -> Option<f32> {
+        if !z.is_finite() {
+            return None;
+        }
+        let (lo, hi) = z_range;
+        if self.log_z {
+            if z <= 0.0 || lo <= 0.0 || hi <= lo {
+                return None;
+            }
+            let l_lo = lo.log10();
+            let l_hi = hi.log10();
+            let span = l_hi - l_lo;
+            if span.abs() < f32::EPSILON {
+                Some(0.5)
+            } else {
+                Some(((z.log10() - l_lo) / span).clamp(0.0, 1.0))
+            }
+        } else {
+            let span = hi - lo;
+            if span.abs() < f32::EPSILON {
+                Some(0.5)
+            } else {
+                Some(((z - lo) / span).clamp(0.0, 1.0))
+            }
+        }
+    }
+
+    /// Samples the scalar `z` value at data coordinates `(x, y)`, returning `None` if `(x, y)` lies
+    /// outside `[x_range] × [y_range]` or lands on a masked (`NaN`) cell.
+    ///
+    /// Uses exact cell lookup when [`Self::interpolate`] is `false` and valid-neighbor-weighted
+    /// bilinear interpolation across cell centers when `true`.
+    #[must_use]
+    pub fn sample_value(&self, x: f32, y: f32) -> Option<f32> {
+        if self.is_empty() || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (x0, x1) = self.x_range;
+        let (y0, y1) = self.y_range;
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            return None;
+        }
+        let u = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let v = ((y - y0) / (y1 - y0)).clamp(0.0, 1.0);
+
+        if !self.interpolate || (self.nx == 1 && self.ny == 1) {
+            let ix = ((u * self.nx as f32).floor() as usize).min(self.nx - 1);
+            let iy = ((v * self.ny as f32).floor() as usize).min(self.ny - 1);
+            let val = self.z_values[iy * self.nx + ix];
+            return val.is_finite().then_some(val);
+        }
+
+        let gx = (u * self.nx as f32 - 0.5).clamp(0.0, (self.nx - 1) as f32);
+        let gy = (v * self.ny as f32 - 0.5).clamp(0.0, (self.ny - 1) as f32);
+        let ix0 = (gx.floor() as usize).min(self.nx - 1);
+        let iy0 = (gy.floor() as usize).min(self.ny - 1);
+        let ix1 = (ix0 + 1).min(self.nx - 1);
+        let iy1 = (iy0 + 1).min(self.ny - 1);
+        let tx = gx - ix0 as f32;
+        let ty = gy - iy0 as f32;
+
+        let candidates = [
+            (self.z_values[iy0 * self.nx + ix0], (1.0 - tx) * (1.0 - ty)),
+            (self.z_values[iy0 * self.nx + ix1], tx * (1.0 - ty)),
+            (self.z_values[iy1 * self.nx + ix0], (1.0 - tx) * ty),
+            (self.z_values[iy1 * self.nx + ix1], tx * ty),
+        ];
+        let mut weighted_sum = 0.0_f32;
+        let mut weight_total = 0.0_f32;
+        for (val, w) in candidates {
+            if val.is_finite() && (!self.log_z || val > 0.0) && w > 0.0 {
+                weighted_sum += val * w;
+                weight_total += w;
+            }
+        }
+        if weight_total > 0.0 {
+            Some(weighted_sum / weight_total)
+        } else {
+            None
+        }
+    }
+
+    /// Samples the colormapped `[r, g, b, a]` byte quadruple at data coordinates `(x, y)`.
+    #[must_use]
+    pub(crate) fn sample_rgba(&self, x: f32, y: f32, z_range: (f32, f32)) -> Option<[u8; 4]> {
+        let z = self.sample_value(x, y)?;
+        let t = self.normalize_z(z, z_range)?;
+        let [r, g, b] = self.colormap.sample(t);
+        let a = (self.alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+        Some([r, g, b, a])
+    }
+
+    /// Packs this heatmap into a colormapped row-major RGBA8 [`Bytes`] texture (`row 0` = bottom
+    /// `iy = 0`, `row h - 1` = top `iy = ny - 1`), downsampling cleanly if either dimension exceeds
+    /// `max_dim` so GPU texture limits are never exceeded.
+    #[must_use]
+    pub(crate) fn to_rgba_texture_bytes(&self, max_dim: u32) -> Option<(u32, u32, Bytes)> {
+        if self.is_empty() || max_dim == 0 {
+            return None;
+        }
+        let limit = max_dim as usize;
+        let out_w = self.nx.min(limit);
+        let out_h = self.ny.min(limit);
+        let z_range = self.resolved_z_range();
+        let alpha_u8 = (self.alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+
+        let mut buf = BytesMut::with_capacity(out_w * out_h * 4);
+        for oy in 0..out_h {
+            let iy = if out_h == self.ny {
+                oy
+            } else {
+                ((oy * self.ny) / out_h).min(self.ny - 1)
+            };
+            let row_offset = iy * self.nx;
+            for ox in 0..out_w {
+                let ix = if out_w == self.nx {
+                    ox
+                } else {
+                    ((ox * self.nx) / out_w).min(self.nx - 1)
+                };
+                let z = self.z_values[row_offset + ix];
+                if let Some(t) = self.normalize_z(z, z_range) {
+                    let [r, g, b] = self.colormap.sample(t);
+                    buf.put_slice(&[r, g, b, alpha_u8]);
+                } else {
+                    buf.put_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        Some((out_w as u32, out_h as u32, buf.freeze()))
+    }
+
+    /// Packs this heatmap into a 16-bit normalized scalar RGBA8 [`Bytes`] texture (`R` = high byte,
+    /// `G` = low byte of `(t * 65535.0).round() as u16`, `B = 0`, `A` = opacity or `0` for masked
+    /// `NaN` cells) so the `wgpu` fragment shader can bilinearly interpolate the true scalar `t`
+    /// before evaluating the [`ColorMap`] per screen pixel.
+    #[must_use]
+    pub(crate) fn to_scalar_texture_bytes(&self, max_dim: u32) -> Option<(u32, u32, Bytes)> {
+        if self.is_empty() || max_dim == 0 {
+            return None;
+        }
+        let limit = max_dim as usize;
+        let out_w = self.nx.min(limit);
+        let out_h = self.ny.min(limit);
+        let z_range = self.resolved_z_range();
+        let alpha_u8 = (self.alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+
+        let mut buf = BytesMut::with_capacity(out_w * out_h * 4);
+        for oy in 0..out_h {
+            let iy = if out_h == self.ny {
+                oy
+            } else {
+                ((oy * self.ny) / out_h).min(self.ny - 1)
+            };
+            let row_offset = iy * self.nx;
+            for ox in 0..out_w {
+                let ix = if out_w == self.nx {
+                    ox
+                } else {
+                    ((ox * self.nx) / out_w).min(self.nx - 1)
+                };
+                let z = self.z_values[row_offset + ix];
+                if let Some(t) = self.normalize_z(z, z_range) {
+                    let q = (t.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                    buf.put_slice(&[(q >> 8) as u8, (q & 0xFF) as u8, 0, alpha_u8]);
+                } else {
+                    buf.put_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        Some((out_w as u32, out_h as u32, buf.freeze()))
+    }
+
+    /// Returns the monotonic content identifier used for ABA-safe GPU texture caching.
+    #[must_use]
+    pub(crate) const fn heatmap_id(&self) -> u64 {
+        self.heatmap_id
     }
 }
 
@@ -1825,6 +2725,9 @@ pub struct SingleChart {
     grid: GridConfig,
     x_minor_lines: Option<usize>,
     y_minor_lines: Option<usize>,
+    heatmap: Option<Box<Heatmap2D>>,
+    colorbar_enabled: bool,
+    colorbar: Colorbar,
 }
 
 impl Default for SingleChart {
@@ -1859,6 +2762,9 @@ impl Default for SingleChart {
             grid: GridConfig::default(),
             x_minor_lines: None,
             y_minor_lines: None,
+            heatmap: None,
+            colorbar_enabled: true,
+            colorbar: Colorbar::default(),
         }
     }
 }
@@ -2377,6 +3283,104 @@ impl SingleChart {
             || self.log_y2
             || !self.y2_tick_format.is_auto()
     }
+
+    /// Attaches a 2D scalar [`Heatmap2D`] backdrop to this chart.
+    ///
+    /// By default, attaching a heatmap automatically displays a vertical [`Colorbar`] on the right
+    /// (disable it with [`Self::with_colorbar`]`(false)`). Any [`Series`] added to the chart are
+    /// rendered crisp on top of the heatmap.
+    #[must_use]
+    pub fn with_heatmap(mut self, heatmap: Heatmap2D) -> Self {
+        self.heatmap = Some(Box::new(heatmap));
+        self
+    }
+
+    /// Replaces or clears the optional [`Heatmap2D`] attached to this chart.
+    pub fn set_heatmap(&mut self, heatmap: Option<Heatmap2D>) {
+        self.heatmap = heatmap.map(Box::new);
+    }
+
+    /// Returns a read-only reference to the attached [`Heatmap2D`], if present.
+    #[must_use]
+    pub fn heatmap(&self) -> Option<&Heatmap2D> {
+        self.heatmap.as_deref()
+    }
+
+    /// Returns a mutable reference to the attached [`Heatmap2D`], if present.
+    pub fn heatmap_mut(&mut self) -> Option<&mut Heatmap2D> {
+        self.heatmap.as_deref_mut()
+    }
+
+    /// Enables or disables the vertical [`Colorbar`] when a [`Heatmap2D`] is attached
+    /// (defaults to `true`).
+    #[must_use]
+    pub fn with_colorbar(mut self, enabled: bool) -> Self {
+        self.colorbar_enabled = enabled;
+        self
+    }
+
+    /// Updates whether the vertical [`Colorbar`] is shown when a [`Heatmap2D`] is present.
+    pub fn set_colorbar(&mut self, enabled: bool) {
+        self.colorbar_enabled = enabled;
+    }
+
+    /// Returns whether the [`Colorbar`] flag is enabled (default `true`).
+    #[must_use]
+    pub const fn colorbar_enabled(&self) -> bool {
+        self.colorbar_enabled
+    }
+
+    /// Returns `true` if a non-empty [`Heatmap2D`] is attached and the colorbar is enabled.
+    #[must_use]
+    pub fn has_colorbar(&self) -> bool {
+        self.colorbar_enabled && self.heatmap.as_ref().is_some_and(|hm| !hm.is_empty())
+    }
+
+    /// Applies a custom [`Colorbar`] configuration (label, tick formatter, tick count) and enables
+    /// colorbar display.
+    #[must_use]
+    pub fn with_colorbar_config(mut self, colorbar: Colorbar) -> Self {
+        self.colorbar = colorbar;
+        self.colorbar_enabled = true;
+        self
+    }
+
+    /// Returns a read-only reference to this chart's [`Colorbar`] configuration.
+    #[must_use]
+    pub const fn colorbar(&self) -> &Colorbar {
+        &self.colorbar
+    }
+
+    /// Sets the rotated description label on this chart's [`Colorbar`] (e.g. `"Power (dB)"`).
+    #[must_use]
+    pub fn z_label(mut self, label: impl Into<String>) -> Self {
+        self.colorbar.label = Some(label.into());
+        self
+    }
+
+    /// Returns the colorbar's Z-axis description label, if configured.
+    #[must_use]
+    pub fn z_axis_label(&self) -> Option<&str> {
+        self.colorbar.label.as_deref()
+    }
+
+    /// Sets the [`TickFormat`] used for both [`Colorbar`] ticks and `(x, y, z)` heatmap hover tooltips.
+    #[must_use]
+    pub fn with_z_tick_format(mut self, format: TickFormat) -> Self {
+        self.colorbar.set_tick_format(format);
+        self
+    }
+
+    /// Updates the scalar Z [`TickFormat`] in place.
+    pub fn set_z_tick_format(&mut self, format: TickFormat) {
+        self.colorbar.set_tick_format(format);
+    }
+
+    /// Returns the active scalar Z [`TickFormat`] used for the colorbar and heatmap hover tooltips.
+    #[must_use]
+    pub fn z_tick_format(&self) -> &TickFormat {
+        self.colorbar.tick_format()
+    }
 }
 
 /// Validates a manual `[min, max]` axis range for finiteness, ordering, and positivity on log axes.
@@ -2407,6 +3411,8 @@ pub struct Surface3D {
     y_coords: Vec<f32>,
     z_values: Vec<f32>,
     colormap: ColorMap,
+    z_min: Option<f32>,
+    z_max: Option<f32>,
     wireframe: bool,
     alpha: f64,
     texture: Option<Arc<RawImage>>,
@@ -2420,6 +3426,8 @@ impl PartialEq for Surface3D {
             && self.y_coords == other.y_coords
             && self.z_values == other.z_values
             && self.colormap == other.colormap
+            && self.z_min == other.z_min
+            && self.z_max == other.z_max
             && self.wireframe == other.wireframe
             && self.alpha == other.alpha
             && self.texture == other.texture
@@ -2454,6 +3462,8 @@ impl Surface3D {
                 y_coords: Vec::new(),
                 z_values: Vec::new(),
                 colormap: ColorMap::default(),
+                z_min: None,
+                z_max: None,
                 wireframe: true,
                 alpha: 0.9,
                 texture: None,
@@ -2480,6 +3490,8 @@ impl Surface3D {
             y_coords,
             z_values,
             colormap: ColorMap::default(),
+            z_min: None,
+            z_max: None,
             wireframe: true,
             alpha: 0.9,
             texture: None,
@@ -2514,6 +3526,8 @@ impl Surface3D {
             y_coords,
             z_values,
             colormap: ColorMap::default(),
+            z_min: None,
+            z_max: None,
             wireframe: true,
             alpha: 0.9,
             texture: None,
@@ -2526,6 +3540,66 @@ impl Surface3D {
     pub fn with_colormap(mut self, colormap: ColorMap) -> Self {
         self.colormap = colormap;
         self
+    }
+
+    /// Sets a validated manual scalar Z color range `[min, max]` used for colormap normalization
+    /// and 3D [`Colorbar`] display.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CartesiusError::InvalidAxisRange`] if `min >= max` or either bound is non-finite.
+    pub fn try_with_z_range(mut self, min: f32, max: f32) -> Result<Self, CartesiusError> {
+        validate_axis_range(min, max, false)?;
+        self.z_min = Some(min);
+        self.z_max = Some(max);
+        Ok(self)
+    }
+
+    /// Sets a manual scalar Z color range `[min, max]` when valid (`min < max` and finite).
+    #[must_use]
+    pub fn with_z_range(mut self, min: f32, max: f32) -> Self {
+        if validate_axis_range(min, max, false).is_ok() {
+            self.z_min = Some(min);
+            self.z_max = Some(max);
+        }
+        self
+    }
+
+    /// Returns the explicit `(z_min, z_max)` color bounds if configured.
+    #[must_use]
+    pub const fn z_range(&self) -> Option<(f32, f32)> {
+        match (self.z_min, self.z_max) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    /// Resolves finite `(z_min, z_max)` color bounds from manual overrides or finite data extrema.
+    #[must_use]
+    pub fn resolved_z_range(&self) -> (f32, f32) {
+        let mut auto_lo = f32::INFINITY;
+        let mut auto_hi = f32::NEG_INFINITY;
+        for &z in &self.z_values {
+            if z.is_finite() {
+                auto_lo = auto_lo.min(z);
+                auto_hi = auto_hi.max(z);
+            }
+        }
+        if !auto_lo.is_finite() || !auto_hi.is_finite() {
+            (auto_lo, auto_hi) = (0.0, 1.0);
+        }
+        let mut lo = self.z_min.unwrap_or(auto_lo);
+        let mut hi = self.z_max.unwrap_or(auto_hi);
+        if !lo.is_finite() || !hi.is_finite() {
+            return (0.0, 1.0);
+        }
+        if (hi - lo).abs() < f32::EPSILON {
+            lo -= 0.5;
+            hi += 0.5;
+        } else if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        (lo, hi)
     }
 
     /// Enables or disables subtle wireframe quad outlines (enabled by default).
@@ -2645,6 +3719,8 @@ pub struct Chart3D {
     grid: GridConfig,
     z_labels: Option<usize>,
     minor_lines: Option<usize>,
+    colorbar_enabled: bool,
+    colorbar: Colorbar,
 }
 
 impl Default for Chart3D {
@@ -2666,6 +3742,8 @@ impl Default for Chart3D {
             grid: GridConfig::default(),
             z_labels: None,
             minor_lines: None,
+            colorbar_enabled: false,
+            colorbar: Colorbar::default(),
         }
     }
 }
@@ -2929,6 +4007,103 @@ impl Chart3D {
     #[must_use]
     pub fn minor_lines(&self) -> Option<usize> {
         self.minor_lines
+    }
+
+    /// Enables or disables a vertical [`Colorbar`] on the right side of this 3D chart showing the
+    /// active [`Surface3D`] colormap and scalar Z scale (defaults to `false`).
+    ///
+    /// When enabled without an explicit [`Self::with_colorbar_label`], the colorbar reuses
+    /// [`Self::z_label`] (if set) and [`Self::z_tick_format`].
+    #[must_use]
+    pub fn with_colorbar(mut self, enabled: bool) -> Self {
+        self.colorbar_enabled = enabled;
+        self
+    }
+
+    /// Updates whether the 3D [`Colorbar`] is displayed.
+    pub fn set_colorbar(&mut self, enabled: bool) {
+        self.colorbar_enabled = enabled;
+    }
+
+    /// Returns whether the 3D [`Colorbar`] flag is enabled (default `false`).
+    #[must_use]
+    pub const fn colorbar_enabled(&self) -> bool {
+        self.colorbar_enabled
+    }
+
+    /// Enables the 3D [`Colorbar`] with a dedicated rotated description `label`.
+    #[must_use]
+    pub fn with_colorbar_label(mut self, label: impl Into<String>) -> Self {
+        self.colorbar.label = Some(label.into());
+        self.colorbar_enabled = true;
+        self
+    }
+
+    /// Applies a custom [`Colorbar`] configuration and enables the 3D colorbar.
+    #[must_use]
+    pub fn with_colorbar_config(mut self, colorbar: Colorbar) -> Self {
+        self.colorbar = colorbar;
+        self.colorbar_enabled = true;
+        self
+    }
+
+    /// Returns a read-only reference to this 3D chart's [`Colorbar`] configuration.
+    #[must_use]
+    pub const fn colorbar(&self) -> &Colorbar {
+        &self.colorbar
+    }
+
+    /// Returns `true` if the 3D colorbar is enabled and at least one colormapped [`Surface3D`] is present.
+    #[must_use]
+    pub fn has_colorbar(&self) -> bool {
+        self.colorbar_surface_spec().is_some()
+    }
+
+    /// Resolves the `(ColorMap, (z_min, z_max))` represented by this 3D chart's colorbar, if active.
+    #[must_use]
+    pub(crate) fn colorbar_surface_spec(&self) -> Option<(ColorMap, (f32, f32))> {
+        if !self.colorbar_enabled {
+            return None;
+        }
+        let mut iter = self.surfaces.iter().filter(|s| {
+            s.texture().is_none()
+                && s.x_coords().len() >= 2
+                && s.y_coords().len() >= 2
+                && s.z_values().len() >= s.x_coords().len() * s.y_coords().len()
+        });
+        let first = iter.next()?;
+        let cmap = first.colormap();
+        let (mut z_lo, mut z_hi) = first.resolved_z_range();
+        for s in iter {
+            if s.colormap() == cmap {
+                let (lo, hi) = s.resolved_z_range();
+                z_lo = z_lo.min(lo);
+                z_hi = z_hi.max(hi);
+            }
+        }
+        Some((cmap, (z_lo, z_hi)))
+    }
+
+    /// Returns the effective rotated description label for this 3D chart's colorbar (preferring
+    /// `colorbar.label` and falling back to `z_label`).
+    #[must_use]
+    pub(crate) fn effective_colorbar_label(&self) -> Option<&str> {
+        self.colorbar
+            .label
+            .as_deref()
+            .or(self.z_label.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the effective [`TickFormat`] for this 3D chart's colorbar (preferring an explicit
+    /// `colorbar.tick_format` and falling back to `z_tick_format`).
+    #[must_use]
+    pub(crate) fn effective_colorbar_tick_format(&self) -> &TickFormat {
+        if !self.colorbar.tick_format().is_auto() {
+            self.colorbar.tick_format()
+        } else {
+            &self.z_tick_format
+        }
     }
 }
 
@@ -3528,5 +4703,89 @@ mod tests {
         assert_eq!(s1, s2);
         assert_ne!(s1.surface_id(), s2.surface_id());
         assert_eq!(s1.clone().surface_id(), s1.surface_id());
+    }
+
+    #[test]
+    fn heatmap2d_sampling_push_column_flip_y_and_colormaps_work() {
+        // Diverging Coolwarm midpoint is neutral light gray, and Inferno/Cividis endpoints clamp cleanly
+        assert_eq!(ColorMap::Coolwarm.sample(0.5), [221, 221, 221]);
+        assert_eq!(ColorMap::Inferno.sample(0.0), [0, 0, 4]);
+        assert_eq!(ColorMap::Cividis.sample(1.0), [253, 234, 69]);
+
+        // Validation errors on try_from_grid
+        assert!(matches!(
+            Heatmap2D::try_from_grid((0.0, 1.0), (0.0, 1.0), 0, 2, vec![]),
+            Err(CartesiusError::InvalidGridData { nx: 0, ny: 2, .. })
+        ));
+        assert!(matches!(
+            Heatmap2D::try_from_grid((2.0, 1.0), (0.0, 1.0), 2, 2, vec![0.0; 4]),
+            Err(CartesiusError::InvalidAxisRange { .. })
+        ));
+        assert!(matches!(
+            Heatmap2D::try_from_grid((0.0, 1.0), (0.0, 1.0), 2, 2, vec![1.0, 2.0, 3.0]),
+            Err(CartesiusError::InvalidGridData {
+                expected: 4,
+                actual: 3,
+                ..
+            })
+        ));
+
+        // 2x2 discrete vs bilinear sampling + flip_y + push_column
+        let hm = Heatmap2D::try_from_grid(
+            (0.0, 2.0),
+            (0.0, 2.0),
+            2,
+            2,
+            vec![
+                10.0, 20.0, // iy = 0 (bottom)
+                30.0, 40.0, // iy = 1 (top)
+            ],
+        )
+        .expect("valid 2x2 heatmap");
+        assert_eq!(hm.resolved_z_range(), (10.0, 40.0));
+        assert_eq!(hm.sample_value(0.25, 0.25), Some(10.0));
+        assert_eq!(hm.sample_value(1.75, 1.75), Some(40.0));
+        assert_eq!(hm.sample_value(-0.1, 1.0), None);
+
+        // Bilinear center of 4 cells (1.0, 1.0) equals exact average 25.0
+        let hm_interp = hm.clone().with_interpolate(true);
+        let mid = hm_interp.sample_value(1.0, 1.0).expect("mid sample");
+        assert!((mid - 25.0).abs() < 1e-4, "expected 25.0, got {mid}");
+
+        // flip_y swaps bottom and top rows
+        let flipped = hm.clone().flip_y();
+        assert_eq!(flipped.sample_value(0.25, 0.25), Some(30.0));
+        assert_eq!(flipped.sample_value(0.25, 1.75), Some(10.0));
+
+        // push_column shifts left and appends new right column while bumping heatmap_id
+        let mut streaming = hm;
+        let id0 = streaming.heatmap_id();
+        streaming
+            .push_column(&[50.0, 60.0], (1.0, 3.0))
+            .expect("push_column");
+        assert!(streaming.heatmap_id() > id0);
+        assert_eq!(streaming.x_range(), (1.0, 3.0));
+        assert_eq!(streaming.z_values(), &[20.0, 50.0, 40.0, 60.0]);
+
+        // SingleChart & Chart3D colorbar flags
+        let chart = SingleChart::new("HM")
+            .with_heatmap(streaming)
+            .z_label("Power")
+            .with_z_tick_format(TickFormat::unit_fixed(0, " dB"));
+        assert!(chart.has_colorbar());
+        assert_eq!(chart.z_axis_label(), Some("Power"));
+        assert!(!chart.clone().with_colorbar(false).has_colorbar());
+
+        let c3 = Chart3D::new("3D")
+            .add_surface(
+                Surface3D::from_fn("S", (-1.0, 1.0), (-1.0, 1.0), 4, 4, |x, y| x - y)
+                    .with_colormap(ColorMap::Coolwarm)
+                    .with_z_range(-2.0, 2.0),
+            )
+            .labels("X", "Y", "Potential")
+            .with_colorbar(true);
+        assert!(c3.has_colorbar());
+        assert_eq!(c3.colorbar_surface_spec(), Some((ColorMap::Coolwarm, (-2.0, 2.0))));
+        assert_eq!(c3.effective_colorbar_label(), Some("Potential"));
     }
 }

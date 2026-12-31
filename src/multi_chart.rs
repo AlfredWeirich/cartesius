@@ -16,7 +16,7 @@
 //!   textured-quad shader (`shader_image`) with zero-copy `bytes::Bytes` RGBA8 pixel caches and
 //!   in-place GPU texture reuse (zero flicker on >2 MB / high-FPS frame updates).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -46,12 +46,13 @@ use crate::layout::{
 };
 use crate::model::{Chart3D, GridItem, ImageFit, Point3D, PointData, RawImage, SingleChart};
 use crate::overlay_2d::{Hover2D, draw_2d_overlay};
-use crate::render_2d::{draw_single_chart, plot_margins_2d};
+use crate::render_2d::{colorbar_margin_2d, draw_single_chart_with_heatmap_mode, plot_margins_2d};
 use crate::render_3d::{
     Camera3DView, MARGIN_3D_BOTTOM, MARGIN_3D_LEFT, MARGIN_3D_RIGHT, MARGIN_3D_TOP,
-    draw_single_chart_3d_with_options, safe_projection_scale,
+    draw_single_chart_3d_full, safe_projection_scale,
 };
 use crate::shader_3d::{PlotArea3DCell, TexturedSurface3DProgram};
+use crate::shader_heatmap::{Heatmap2DShaderProgram, MAX_HEATMAP_TEXTURE_DIM};
 use crate::shader_image::{RawImageShaderProgram, next_tile_gpu_id};
 use crate::theme::ChartTheme;
 
@@ -134,6 +135,7 @@ struct GridTile {
     cache_generation: Cell<u64>,
     tile_gpu_id: u64,
     image_cache: Option<CachedImageBytes>,
+    heatmap_cache: RefCell<Option<CachedImageBytes>>,
     view_2d: Cell<View2DTransform>,
     hover_2d: Cell<Option<Hover2D>>,
     camera_delta: Cell<Interactive3DDelta>,
@@ -167,11 +169,40 @@ impl GridTile {
             cache_generation: Cell::new(0),
             tile_gpu_id: next_tile_gpu_id(),
             image_cache,
+            heatmap_cache: RefCell::new(None),
             view_2d: Cell::new(View2DTransform::default()),
             hover_2d: Cell::new(None),
             camera_delta: Cell::new(Interactive3DDelta::default()),
             plot_area_3d: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Returns cached 16-bit scalar RGBA8 texture bytes for an attached 2D [`crate::Heatmap2D`],
+    /// rebuilding only when `heatmap.heatmap_id()` changes (zero CPU conversion work during 2D pan/zoom).
+    fn cached_heatmap_bytes(&self) -> Option<(u64, u32, u32, Bytes)> {
+        let GridItem::Chart(chart) = &self.item else {
+            return None;
+        };
+        let hm = chart.heatmap().filter(|h| !h.is_empty())?;
+        let id = hm.heatmap_id();
+        if let Some(existing) = self.heatmap_cache.borrow().as_ref()
+            && existing.content_id == id
+        {
+            return Some((
+                existing.content_id,
+                existing.width,
+                existing.height,
+                existing.rgba.clone(),
+            ));
+        }
+        let (w, h, rgba) = hm.to_scalar_texture_bytes(MAX_HEATMAP_TEXTURE_DIM)?;
+        *self.heatmap_cache.borrow_mut() = Some(CachedImageBytes {
+            content_id: id,
+            width: w,
+            height: h,
+            rgba: rgba.clone(),
+        });
+        Some((id, w, h, rgba))
     }
 
     /// Clears this tile's canvas cache and increments `cache_generation` so the next frame redraws.
@@ -579,15 +610,36 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
                     });
                 }
 
+                let cb_w = colorbar_margin_2d(chart) as f32;
+
                 if chart.has_secondary_y()
                     && let Some(y2_lab) = chart.y2_axis_label()
                     && !y2_lab.is_empty()
                 {
                     frame.with_save(|frame| {
-                        frame.translate(iced::Vector::new(size.width - 11.0, center_y));
+                        frame.translate(iced::Vector::new(size.width - cb_w - 11.0, center_y));
                         frame.rotate(std::f32::consts::FRAC_PI_2);
                         frame.fill_text(canvas::Text {
                             content: y2_lab.to_owned(),
+                            position: Point::ORIGIN,
+                            color: Color::from_rgb8(fr, fg, fb),
+                            size: iced::Pixels(15.0),
+                            align_x: iced::widget::text::Alignment::Center,
+                            align_y: iced::alignment::Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+                    });
+                }
+
+                if chart.has_colorbar()
+                    && let Some(z_lab) = chart.z_axis_label()
+                    && !z_lab.is_empty()
+                {
+                    frame.with_save(|frame| {
+                        frame.translate(iced::Vector::new(size.width - 11.0, center_y));
+                        frame.rotate(std::f32::consts::FRAC_PI_2);
+                        frame.fill_text(canvas::Text {
+                            content: z_lab.to_owned(),
                             position: Point::ORIGIN,
                             color: Color::from_rgb8(fr, fg, fb),
                             size: iced::Pixels(15.0),
@@ -617,7 +669,15 @@ impl<Message> Chart<Message> for Tile2DView<'_> {
         }
 
         if let GridItem::Chart(chart) = &self.tile.item {
-            draw_single_chart(chart, self.tile.view_2d.get(), &root, &self.theme);
+            let gpu_heatmap_active = chart.heatmap().is_some_and(|hm| !hm.is_empty());
+            draw_single_chart_with_heatmap_mode(
+                chart,
+                self.tile.view_2d.get(),
+                &root,
+                &self.theme,
+                false,
+                gpu_heatmap_active,
+            );
         }
     }
 }
@@ -931,7 +991,34 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         R: plotters_iced2::Renderer,
         F: Fn(&mut iced::widget::canvas::Frame),
     {
-        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, f)
+        plotters_iced2::Renderer::draw_cache(renderer, &self.tile.cache, size, |frame| {
+            f(frame);
+            if size.width > 180.0
+                && size.height >= MIN_TILE_PX as f32
+                && let GridItem::Chart3D(chart) = &self.tile.item
+                && chart.has_colorbar()
+                && let Some(cb_lab) = chart.effective_colorbar_label()
+            {
+                let [fr, fg, fb] = self.theme.foreground;
+                let center_y = match self.tile.plot_area_3d.get() {
+                    Some((_, (y0, y1))) => 0.5 * (y0 as f32 + y1 as f32),
+                    None => size.height * 0.52,
+                };
+                frame.with_save(|frame| {
+                    frame.translate(iced::Vector::new(size.width - 11.0, center_y));
+                    frame.rotate(std::f32::consts::FRAC_PI_2);
+                    frame.fill_text(canvas::Text {
+                        content: cb_lab.to_owned(),
+                        position: Point::ORIGIN,
+                        color: Color::from_rgb8(fr, fg, fb),
+                        size: iced::Pixels(15.0),
+                        align_x: iced::widget::text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        ..canvas::Text::default()
+                    });
+                });
+            }
+        })
     }
 
     fn draw_chart<DB: DrawingBackend>(&self, _state: &Self::State, root: DrawingArea<DB, Shift>) {
@@ -952,12 +1039,13 @@ impl<Message> Chart<Message> for Tile3DView<'_> {
         if let (GridItem::Chart3D(chart), Some(camera)) =
             (&self.tile.item, self.tile.effective_3d_render_camera())
         {
-            let range = draw_single_chart_3d_with_options(
+            let range = draw_single_chart_3d_full(
                 chart,
                 camera,
                 &root,
                 &self.theme,
                 chart.has_textured_surface(),
+                false,
             );
             self.tile
                 .plot_area_3d
@@ -2653,7 +2741,7 @@ impl MultiChart {
     ) -> Element<'a, Message> {
         let tile = &self.tiles[tile_idx];
         match &tile.item {
-            GridItem::Chart(_) => {
+            GridItem::Chart(chart) => {
                 let base_chart: Element<'a, Message> = ChartWidget::new(Tile2DView {
                     tile,
                     theme: self.theme,
@@ -2671,12 +2759,60 @@ impl MultiChart {
                 .height(Length::Fill)
                 .into();
 
-                Stack::new()
-                    .push(base_chart)
-                    .push(overlay)
+                if let (Some(hm), Some((hm_id, tex_w, tex_h, rgba))) =
+                    (chart.heatmap(), tile.cached_heatmap_bytes())
+                {
+                    let margins = plot_margins_2d(chart);
+                    let ((xmin, xmax), (ymin, ymax)) =
+                        resolve_2d_bounds_with_view(chart, tile.view_2d.get());
+                    let (hx0, hx1) = hm.x_range();
+                    let (hy0, hy1) = hm.y_range();
+
+                    let gpu_heatmap: Element<'a, Message> = shader(Heatmap2DShaderProgram {
+                        tile_gpu_id: tile.tile_gpu_id,
+                        heatmap_id: hm_id,
+                        tex_width: tex_w,
+                        tex_height: tex_h,
+                        scalar_rgba: rgba,
+                        colormap: hm.colormap(),
+                        margins: (margins.left, margins.right, margins.top, margins.bottom),
+                        vis_bounds: (xmin, xmax, ymin, ymax),
+                        hm_bounds: (hx0, hx1, hy0, hy1),
+                        log_x: chart.log_x(),
+                        log_y: chart.log_y(),
+                        interpolate: hm.interpolate(),
+                    })
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .into()
+                    .into();
+
+                    let stack = Stack::new()
+                        .push(gpu_heatmap)
+                        .push(base_chart)
+                        .push(overlay)
+                        .width(Length::Fill)
+                        .height(Length::Fill);
+
+                    if let Some([r, g, b]) = self.theme.background {
+                        container(stack)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(Color::from_rgb8(r, g, b))),
+                                ..Default::default()
+                            })
+                            .into()
+                    } else {
+                        stack.into()
+                    }
+                } else {
+                    Stack::new()
+                        .push(base_chart)
+                        .push(overlay)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                }
             }
             GridItem::Chart3D(chart) => {
                 let base_chart: Element<'a, Message> = ChartWidget::new(Tile3DView {

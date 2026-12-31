@@ -26,12 +26,15 @@ use plotters::prelude::{IntoDrawingArea, SVGBackend};
 
 use crate::layout::{
     View2DTransform, bounds_for_chart_3d, infer_bar_width, resolve_2d_bounds_dual_with_view,
+    trace_heatmap_contours,
 };
 use crate::model::{
-    Chart3D, GridItem, LegendPosition, RawImage, SeriesStyle, SingleChart, TickFormat, TimeFormat,
-    YAxis,
+    Chart3D, ColorMap, GridItem, LegendPosition, RawImage, SeriesStyle, SingleChart, TickFormat,
+    TimeFormat, YAxis,
 };
-use crate::render_2d::{draw_single_chart_with_options, plot_margins_2d, series_rgb};
+use crate::render_2d::{
+    colorbar_margin_2d, draw_single_chart_with_options, plot_margins_2d, series_rgb,
+};
 use crate::render_3d::Camera3DView;
 use crate::theme::ChartTheme;
 
@@ -93,7 +96,7 @@ pub(crate) fn render_multi_chart_html(
                 count_2d += 1;
 
                 let svg = render_2d_svg(chart, tile.view_2d, &theme);
-                append_2d_metadata_json(&mut meta_2d_json, chart, tile.view_2d);
+                append_2d_metadata_json(&mut meta_2d_json, chart, tile.view_2d, &theme);
 
                 let _ = write!(
                     tiles_html,
@@ -454,13 +457,31 @@ fn append_tick_format_json(out: &mut String, fmt: &TickFormat) {
     }
 }
 
+/// Appends JSON array of `#rrggbb` hex stops for `colormap`.
+fn append_colormap_stops_json(out: &mut String, colormap: ColorMap) {
+    out.push('[');
+    for (i, &[r, g, b]) in colormap.stops().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"#{r:02x}{g:02x}{b:02x}\"");
+    }
+    out.push(']');
+}
+
 /// Appends full JSON scene & metadata for a 2D chart tile so the browser runtime can support
 /// interactive drag-panning, cursor-centered wheel zooming, `Cmd`/`Ctrl` box-zooming, double-click
-/// reset, `linked_x_group` synchronization, dual Y axes, formatted ticks, and nearest-point
-/// `y ± σ` tooltips.
-fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTransform) {
+/// reset, `linked_x_group` synchronization, dual Y axes, 2D heatmaps with colorbars, formatted
+/// ticks, and nearest-point / `(x, y, z)` tooltips.
+fn append_2d_metadata_json(
+    out: &mut String,
+    chart: &SingleChart,
+    view: View2DTransform,
+    theme: &ChartTheme,
+) {
     let margins = plot_margins_2d(chart);
-    let right_pad = if chart.has_secondary_y() {
+    let cb_w = colorbar_margin_2d(chart);
+    let right_pad = if chart.has_secondary_y() || chart.has_colorbar() {
         margins.right
     } else {
         10_u32
@@ -482,7 +503,8 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
     let legend_pos = legend_pos_code(chart.legend_position());
     let has_custom_fmt = matches!(chart.x_tick_format(), TickFormat::Custom(_))
         || matches!(chart.y_tick_format(), TickFormat::Custom(_))
-        || matches!(chart.y2_tick_format(), TickFormat::Custom(_));
+        || matches!(chart.y2_tick_format(), TickFormat::Custom(_))
+        || (chart.has_colorbar() && matches!(chart.z_tick_format(), TickFormat::Custom(_)));
     let x_labels_json = match chart.x_labels() {
         Some(n) => n.to_string(),
         None => "null".to_owned(),
@@ -494,11 +516,12 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
 
     let _ = write!(
         out,
-        r#"{{"title":"{}","xl":"{}","yl":"{}","y2l":"{}","rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"y2r":{y2_json},"logX":{},"logY":{},"logY2":{},"crosshair":{},"grid":{},"xLabels":{x_labels_json},"yLabels":{y_labels_json},"legendPos":"{legend_pos}","hasCustomFmt":{has_custom_fmt},"group":{group_json},"xf":"#,
+        r#"{{"title":"{}","xl":"{}","yl":"{}","y2l":"{}","zl":"{}","cbW":{cb_w},"rect":[{plot_x0},{plot_y0},{plot_w},{plot_h}],"xr":[{},{}],"yr":[{},{}],"y2r":{y2_json},"logX":{},"logY":{},"logY2":{},"crosshair":{},"grid":{},"xLabels":{x_labels_json},"yLabels":{y_labels_json},"legendPos":"{legend_pos}","hasCustomFmt":{has_custom_fmt},"group":{group_json},"xf":"#,
         escape_json_str(&chart.title),
         escape_json_str(chart.x_axis_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y_axis_label.as_deref().unwrap_or("")),
         escape_json_str(chart.y2_axis_label().unwrap_or("")),
+        escape_json_str(chart.z_axis_label().unwrap_or("")),
         json_f32(x_range.0),
         json_f32(x_range.1),
         json_f32(y_range.0),
@@ -514,6 +537,69 @@ fn append_2d_metadata_json(out: &mut String, chart: &SingleChart, view: View2DTr
     append_tick_format_json(out, chart.y_tick_format());
     out.push_str(r#","y2f":"#);
     append_tick_format_json(out, chart.y2_tick_format());
+    out.push_str(r#","zf":"#);
+    append_tick_format_json(out, chart.z_tick_format());
+    out.push_str(r#","hm":"#);
+    if let Some(hm) = chart.heatmap().filter(|h| !h.is_empty())
+        && let Some((tex_w, tex_h, rgba)) = hm.to_rgba_texture_bytes(512)
+    {
+        let (hx0, hx1) = hm.x_range();
+        let (hy0, hy1) = hm.y_range();
+        let (zlo, zhi) = hm.resolved_z_range();
+        let rgba_b64 = encode_base64(rgba.as_ref());
+
+        // Downsample scalar z grid to <= 256x256 LE f32 bytes for compact exact hover tooltips.
+        let znx = hm.nx().min(256);
+        let zny = hm.ny().min(256);
+        let mut z_bytes = Vec::with_capacity(znx * zny * 4);
+        let zs = hm.z_values();
+        for oy in 0..zny {
+            let iy = ((oy * hm.ny()) / zny).min(hm.ny() - 1);
+            for ox in 0..znx {
+                let ix = ((ox * hm.nx()) / znx).min(hm.nx() - 1);
+                z_bytes.extend_from_slice(&zs[iy * hm.nx() + ix].to_le_bytes());
+            }
+        }
+        let z_b64 = encode_base64(&z_bytes);
+        let [cr, cg, cb_col] = hm.contour_color().unwrap_or(theme.foreground);
+        let contours =
+            trace_heatmap_contours(hm, (hx0, hx1, hy0, hy1), chart.log_x(), chart.log_y());
+
+        let _ = write!(
+            out,
+            r##"{{"label":"{}","xr":[{},{}],"yr":[{},{}],"zr":[{},{}],"tw":{tex_w},"th":{tex_h},"rgba":"{rgba_b64}","znx":{znx},"zny":{zny},"zF32":"{z_b64}","interp":{},"logZ":{},"cb":{},"cbTicks":{},"cColor":"rgba({cr},{cg},{cb_col},{:.3})","stops":"##,
+            escape_json_str(&hm.label),
+            json_f32(hx0),
+            json_f32(hx1),
+            json_f32(hy0),
+            json_f32(hy1),
+            json_f32(zlo),
+            json_f32(zhi),
+            hm.interpolate(),
+            hm.log_z(),
+            chart.has_colorbar(),
+            chart.colorbar().ticks().unwrap_or(6),
+            hm.contour_alpha(),
+        );
+        append_colormap_stops_json(out, hm.colormap());
+        out.push_str(r#","contours":["#);
+        for (ci, &(a, b)) in contours.iter().enumerate() {
+            if ci > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "[{},{},{},{}]",
+                json_f32(a.0),
+                json_f32(a.1),
+                json_f32(b.0),
+                json_f32(b.1),
+            );
+        }
+        out.push_str("]}");
+    } else {
+        out.push_str("null");
+    }
     out.push_str(r#","seriesDefs":["#);
 
     for (k, s) in chart.series.iter().enumerate() {
@@ -668,18 +754,7 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
         }
         first_surf = false;
 
-        let mut z_lo = f32::INFINITY;
-        let mut z_hi = f32::NEG_INFINITY;
-        for &z in zs {
-            if z.is_finite() {
-                z_lo = z_lo.min(z);
-                z_hi = z_hi.max(z);
-            }
-        }
-        if !z_lo.is_finite() || !z_hi.is_finite() {
-            z_lo = 0.0;
-            z_hi = 1.0;
-        }
+        let (z_lo, z_hi) = surface.resolved_z_range();
         let z_span = z_hi - z_lo;
         let [sr, sg, sb] = surface
             .texture()
@@ -750,7 +825,24 @@ fn append_3d_metadata_json(out: &mut String, chart: &Chart3D, cam: Camera3DView)
         }
         out.push_str("]}");
     }
-    out.push_str("]}");
+    out.push_str(r#"],"cb":"#);
+    if let Some((cmap, (zlo, zhi))) = chart.colorbar_surface_spec() {
+        let _ = write!(
+            out,
+            r#"{{"zr":[{},{}],"label":"{}","ticks":{},"zf":"#,
+            json_f32(zlo),
+            json_f32(zhi),
+            escape_json_str(chart.effective_colorbar_label().unwrap_or("")),
+            chart.colorbar().ticks().unwrap_or(6),
+        );
+        append_tick_format_json(out, chart.effective_colorbar_tick_format());
+        out.push_str(r#","stops":"#);
+        append_colormap_stops_json(out, cmap);
+        out.push('}');
+    } else {
+        out.push_str("null");
+    }
+    out.push('}');
 }
 
 /// Appends Base64-encoded RGB8 image metadata for a [`RawImage`] tile.
@@ -1106,6 +1198,71 @@ const JS_RUNTIME: &str = r#"
     const visYr = () => transformAxis2D(m.yr, st.panY, st.zoomY, m.logY);
     const visY2r = () => m.y2r ? transformAxis2D(m.y2r, st.panY, st.zoomY, m.logY2) : null;
 
+    // Decode optional 2D heatmap RGBA8 texture (into a reusable PNG data URL) & Float32 scalar grid
+    let hmDataUrl = null;
+    let hmZValues = null;
+    if (m.hm && typeof document !== "undefined") {
+      try {
+        const bin = atob(m.hm.rgba);
+        const hc = document.createElement("canvas");
+        hc.width = m.hm.tw;
+        hc.height = m.hm.th;
+        const hctx = hc.getContext("2d");
+        if (hctx) {
+          const imgData = hctx.createImageData(m.hm.tw, m.hm.th);
+          const dst = imgData.data;
+          // Flip bottom-to-top rows (`iy = 0` at bottom) into top-to-bottom `<canvas>` scanlines
+          for (let iy = 0; iy < m.hm.th; iy++) {
+            const srcRow = (m.hm.th - 1 - iy) * m.hm.tw * 4;
+            const dstRow = iy * m.hm.tw * 4;
+            for (let k = 0; k < m.hm.tw * 4; k++) {
+              dst[dstRow + k] = bin.charCodeAt(srcRow + k);
+            }
+          }
+          hctx.putImageData(imgData, 0, 0);
+          hmDataUrl = hc.toDataURL();
+        }
+        const zBin = atob(m.hm.zF32);
+        const u8 = new Uint8Array(zBin.length);
+        for (let i = 0; i < zBin.length; i++) u8[i] = zBin.charCodeAt(i);
+        hmZValues = new Float32Array(u8.buffer);
+      } catch (_) {}
+    }
+
+    const sampleHmZ = (dx, dy) => {
+      if (!m.hm || !hmZValues) return null;
+      const [hx0, hx1] = m.hm.xr, [hy0, hy1] = m.hm.yr;
+      if (dx < hx0 || dx > hx1 || dy < hy0 || dy > hy1) return null;
+      const u = clamp((dx - hx0) / (hx1 - hx0), 0, 1);
+      const v = clamp((dy - hy0) / (hy1 - hy0), 0, 1);
+      const nx = m.hm.znx, ny = m.hm.zny;
+      if (!m.hm.interp || (nx === 1 && ny === 1)) {
+        const ix = Math.min(nx - 1, Math.floor(u * nx));
+        const iy = Math.min(ny - 1, Math.floor(v * ny));
+        const val = hmZValues[iy * nx + ix];
+        return Number.isFinite(val) ? val : null;
+      }
+      const gx = clamp(u * nx - 0.5, 0, nx - 1);
+      const gy = clamp(v * ny - 0.5, 0, ny - 1);
+      const ix0 = Math.min(nx - 1, Math.floor(gx)), iy0 = Math.min(ny - 1, Math.floor(gy));
+      const ix1 = Math.min(nx - 1, ix0 + 1), iy1 = Math.min(ny - 1, iy0 + 1);
+      const tx = gx - ix0, ty = gy - iy0;
+      const cands = [
+        [hmZValues[iy0 * nx + ix0], (1 - tx) * (1 - ty)],
+        [hmZValues[iy0 * nx + ix1], tx * (1 - ty)],
+        [hmZValues[iy1 * nx + ix0], (1 - tx) * ty],
+        [hmZValues[iy1 * nx + ix1], tx * ty],
+      ];
+      let wSum = 0, vSum = 0;
+      for (const [val, w] of cands) {
+        if (Number.isFinite(val) && (!m.hm.logZ || val > 0) && w > 0) {
+          vSum += val * w;
+          wSum += w;
+        }
+      }
+      return wSum > 0 ? (vSum / wSum) : null;
+    };
+
     const renderChart = () => {
       const [x0, y0, pw, ph] = m.rect;
       const x1 = x0 + pw, y1 = y0 + ph;
@@ -1114,10 +1271,37 @@ const JS_RUNTIME: &str = r#"
       const yTicks = computeTicks(yr, m.logY, m.yLabels ?? 6);
 
       let parts = [`<svg viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet" xmlns="${SVG_NS}">`];
-      parts.push(`<defs><clipPath id="clip2d-${idx}"><rect x="${x0}" y="${y0}" width="${pw}" height="${ph}"/></clipPath></defs>`);
+      let defs = `<clipPath id="clip2d-${idx}"><rect x="${x0}" y="${y0}" width="${pw}" height="${ph}"/></clipPath>`;
+      if (m.hm && m.hm.cb && m.hm.stops && m.hm.stops.length > 0) {
+        defs += `<linearGradient id="cb2d-${idx}" x1="0" y1="1" x2="0" y2="0">`;
+        const last = Math.max(1, m.hm.stops.length - 1);
+        m.hm.stops.forEach((col, si) => {
+          defs += `<stop offset="${((si / last) * 100).toFixed(1)}%" stop-color="${col}"/>`;
+        });
+        defs += `</linearGradient>`;
+      }
+      parts.push(`<defs>${defs}</defs>`);
 
       if (m.title) {
         parts.push(`<text x="320" y="17" text-anchor="middle" fill="${THEME.fg}" font-size="16" font-weight="500">${escXml(m.title)}</text>`);
+      }
+
+      // Clipped 2D heatmap backdrop drawn underneath grid lines and series
+      if (m.hm && hmDataUrl) {
+        const fx0 = dataToFrac(m.hm.xr[0], xr, m.logX);
+        const fx1 = dataToFrac(m.hm.xr[1], xr, m.logX);
+        const fy0 = dataToFrac(m.hm.yr[0], yr, m.logY);
+        const fy1 = dataToFrac(m.hm.yr[1], yr, m.logY);
+        if (fx0 !== null && fx1 !== null && fy0 !== null && fy1 !== null) {
+          const hx = x0 + fx0 * pw;
+          const hw = (fx1 - fx0) * pw;
+          const hy = y0 + (1 - fy1) * ph;
+          const hh = (fy1 - fy0) * ph;
+          if (hw > 0.5 && hh > 0.5) {
+            const ir = m.hm.interp ? "auto" : "pixelated";
+            parts.push(`<g clip-path="url(#clip2d-${idx})"><image href="${hmDataUrl}" x="${hx.toFixed(2)}" y="${hy.toFixed(2)}" width="${hw.toFixed(2)}" height="${hh.toFixed(2)}" preserveAspectRatio="none" style="image-rendering:${ir}"/></g>`);
+          }
+        }
       }
 
       // Grid lines & tick labels
@@ -1160,11 +1344,39 @@ const JS_RUNTIME: &str = r#"
       }
       if (m.y2l) {
         const cy = (y0 + ph * 0.5).toFixed(1);
-        parts.push(`<text x="627" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(90, 627, ${cy})">${escXml(m.y2l)}</text>`);
+        const y2x = 640 - (m.cbW || 0) - 11;
+        parts.push(`<text x="${y2x}" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(90, ${y2x}, ${cy})">${escXml(m.y2l)}</text>`);
+      }
+      if (m.hm && m.hm.cb && m.cbW > 0) {
+        const stripX0 = 640 - m.cbW;
+        const cbX0 = stripX0 + 14, cbW = 14, cbX1 = cbX0 + cbW;
+        parts.push(`<rect x="${cbX0}" y="${y0}" width="${cbW}" height="${ph}" fill="url(#cb2d-${idx})" stroke="${THEME.fg}" stroke-width="1"/>`);
+        const cbTicks = computeTicks(m.hm.zr, m.hm.logZ, m.hm.cbTicks || 6);
+        for (const tz of cbTicks) {
+          const fz = dataToFrac(tz, m.hm.zr, m.hm.logZ);
+          if (fz === null || fz < -1e-4 || fz > 1 + 1e-4) continue;
+          const sy = y0 + (1 - fz) * ph;
+          parts.push(`<line x1="${cbX1}" y1="${sy.toFixed(2)}" x2="${cbX1 + 4}" y2="${sy.toFixed(2)}" stroke="${THEME.fg}" stroke-width="1"/>`);
+          parts.push(`<text x="${cbX1 + 8}" y="${(sy + 3.5).toFixed(2)}" text-anchor="start" fill="${THEME.fg}" font-size="11">${escXml(fmtTick(tz, m.zf))}</text>`);
+        }
+        if (m.zl) {
+          const cy = (y0 + ph * 0.5).toFixed(1);
+          parts.push(`<text x="629" y="${cy}" text-anchor="middle" fill="${THEME.fg}" font-size="13.5" transform="rotate(90, 629, ${cy})">${escXml(m.zl)}</text>`);
+        }
       }
 
-      // Clipped data layer: bars, error bars, lines, scatter points (primary & secondary Y axes)
+      // Clipped data layer: contours, bars, error bars, lines, scatter points (primary & secondary Y axes)
       parts.push(`<g clip-path="url(#clip2d-${idx})">`);
+      if (m.hm && m.hm.contours && m.hm.contours.length > 0) {
+        let cd = "";
+        for (const seg of m.hm.contours) {
+          const ax = dataToFrac(seg[0], xr, m.logX), ay = dataToFrac(seg[1], yr, m.logY);
+          const bx = dataToFrac(seg[2], xr, m.logX), by = dataToFrac(seg[3], yr, m.logY);
+          if (ax === null || ay === null || bx === null || by === null) continue;
+          cd += `M${(x0 + ax * pw).toFixed(2)},${(y0 + (1 - ay) * ph).toFixed(2)}L${(x0 + bx * pw).toFixed(2)},${(y0 + (1 - by) * ph).toFixed(2)}`;
+        }
+        if (cd) parts.push(`<path d="${cd}" stroke="${m.hm.cColor}" stroke-width="1" fill="none"/>`);
+      }
       const drawErrBars = (s, sYr, sLogY) => {
         for (const p of s.pts) {
           if (!p || p[2] === null) continue;
@@ -1538,16 +1750,24 @@ const JS_RUNTIME: &str = r#"
         dot.setAttribute("fill", snap.color);
         halo.setAttribute("visibility", "visible");
         dot.setAttribute("visibility", "visible");
-        placeTooltip(snap.sx, snap.sy, snap.label, formatSnapText(snap));
+        let txt = formatSnapText(snap);
+        if (snap.ya === 0) {
+          const hz = sampleHmZ(snap.x, snap.y);
+          if (hz !== null) txt += `   z: ${fmtTick(hz, m.zf)}`;
+        }
+        placeTooltip(snap.sx, snap.sy, snap.label, txt);
       } else {
         halo.setAttribute("visibility", "hidden");
         dot.setAttribute("visibility", "hidden");
         const fy = 1 - (vy - y0) / ph;
         const dataY = fracToData(fy, yr, m.logY);
+        const hz = sampleHmZ(dataX, dataY);
+        const zSuffix = hz !== null ? `   z: ${fmtTick(hz, m.zf)}` : "";
+        const ttHeader = (hz !== null && m.hm && m.hm.label) ? m.hm.label : "";
         const ttLine = y2r
-          ? `x: ${fmtTick(dataX, m.xf)}   y1: ${fmtTick(dataY, m.yf)}   y2: ${fmtTick(fracToData(fy, y2r, m.logY2), m.y2f)}`
-          : `x: ${fmtTick(dataX, m.xf)}   y: ${fmtTick(dataY, m.yf)}`;
-        placeTooltip(vx, vy, "", ttLine);
+          ? `x: ${fmtTick(dataX, m.xf)}   y1: ${fmtTick(dataY, m.yf)}   y2: ${fmtTick(fracToData(fy, y2r, m.logY2), m.y2f)}${zSuffix}`
+          : `x: ${fmtTick(dataX, m.xf)}   y: ${fmtTick(dataY, m.yf)}${zSuffix}`;
+        placeTooltip(vx, vy, ttHeader, ttLine);
       }
       if (m.group) {
         tiles2D.forEach((t) => { if (t !== entry && t.m.group === m.group) t.renderLinkedX(dataX); });
@@ -1578,6 +1798,9 @@ const JS_RUNTIME: &str = r#"
       return [center - half, center + half];
     });
 
+    const cbPad3D = m.cb ? 92 : 0;
+    const availW3D = () => cv.width - cbPad3D;
+
     const project = (x, y, z, bds) => {
       const nx = ((x - bds[0][0]) / (bds[0][1] - bds[0][0])) * 2 - 1;
       const ny = ((y - bds[1][0]) / (bds[1][1] - bds[1][0])) * 2 - 1;
@@ -1588,8 +1811,9 @@ const JS_RUNTIME: &str = r#"
       const rz = nx * sy + nz * cy;
       const ry = ny * cp - rz * sp;
       const depth = ny * sp + rz * cp;
-      const scale = Math.min(cv.width, cv.height) * 0.42 * Math.min(0.72, Math.max(0.1, m.scale));
-      return [cv.width * 0.5 + rx * scale, cv.height * 0.54 - ry * scale, depth];
+      const aw = availW3D();
+      const scale = Math.min(aw, cv.height) * 0.42 * Math.min(0.72, Math.max(0.1, m.scale));
+      return [aw * 0.5 + rx * scale, cv.height * 0.54 - ry * scale, depth];
     };
 
     const clipSeg3D = (p0, p1, b) => {
@@ -1828,7 +2052,8 @@ const JS_RUNTIME: &str = r#"
           maxTickW = Math.max(maxTickW, ctx.measureText(tStr).width);
           let tx = pt[0] + nx * 8;
           let ty = pt[1] + ny * 8;
-          tx = clamp(tx, 10, cv.width - 10);
+          const maxRight = availW3D() - 8;
+          tx = clamp(tx, 10, maxRight);
           ty = clamp(ty, titleTop, cv.height - 10);
           ctx.textAlign = align;
           ctx.textBaseline = base;
@@ -1839,14 +2064,15 @@ const JS_RUNTIME: &str = r#"
         if (!labelText) continue;
 
         ctx.font = "13px sans-serif";
+        const maxRight = availW3D();
         const lblOut = Math.max(28, 18 + Math.abs(nx) * maxTickW * 0.85);
         let lx = mx + nx * lblOut;
         let ly = my + ny * Math.max(26, 18 + Math.abs(ny) * 14);
         const tw = ctx.measureText(labelText).width;
         const th = 14;
-        if (align === "left") lx = clamp(lx, 8, Math.max(8, cv.width - 8 - tw));
-        else if (align === "right") lx = clamp(lx, Math.min(cv.width - 8, 8 + tw), cv.width - 8);
-        else lx = clamp(lx, Math.min(cv.width - 8, 8 + tw / 2), Math.max(8, cv.width - 8 - tw / 2));
+        if (align === "left") lx = clamp(lx, 8, Math.max(8, maxRight - 8 - tw));
+        else if (align === "right") lx = clamp(lx, Math.min(maxRight - 8, 8 + tw), maxRight - 8);
+        else lx = clamp(lx, Math.min(maxRight - 8, 8 + tw / 2), Math.max(8, maxRight - 8 - tw / 2));
 
         if (base === "top") ly = clamp(ly, titleTop, Math.max(titleTop, cv.height - 8 - th));
         else if (base === "bottom") ly = clamp(ly, Math.min(cv.height - 8, titleTop + th), cv.height - 8);
@@ -1901,9 +2127,9 @@ const JS_RUNTIME: &str = r#"
         const contentW = Math.max(...rows3D.map((r) => (r.hasSwatch ? swatchW + gap + r.tw + 4 : r.tw + 4)));
         const lw = Math.min(maxBoxW, Math.max(60, Math.ceil(2 * padX + contentW)));
         const lh = 2 * padY + rows3D.length * rowH;
-        const rawLx = (m.legendPos === "ul" || m.legendPos === "ll") ? 12 : (cv.width - lw - 12);
+        const rawLx = (m.legendPos === "ul" || m.legendPos === "ll") ? 12 : (availW3D() - lw - 12);
         const rawLy = (m.legendPos === "ll" || m.legendPos === "lr") ? (cv.height - lh - 12) : 12;
-        const lx = Math.max(6, Math.min(Math.max(6, cv.width - lw - 6), rawLx));
+        const lx = Math.max(6, Math.min(Math.max(6, availW3D() - lw - 6), rawLx));
         const ly = Math.max(6, Math.min(Math.max(6, cv.height - lh - 6), rawLy));
         ctx.fillStyle = THEME.legendBg;
         ctx.strokeStyle = THEME.legendBorder;
@@ -1938,6 +2164,47 @@ const JS_RUNTIME: &str = r#"
           ctx.fillStyle = THEME.fg;
           ctx.fillText(it.label, textX, rowCy);
         });
+        ctx.textBaseline = "alphabetic";
+      }
+
+      // Optional 3D vertical Colorbar on the right of the <canvas>
+      if (m.cb && m.cb.stops && m.cb.stops.length > 0) {
+        const barX = availW3D() + 12, barW = 14;
+        const barY0 = (m.title ? 44 : 22), barY1 = cv.height - 26, barH = Math.max(20, barY1 - barY0);
+        const grad = ctx.createLinearGradient(0, barY0 + barH, 0, barY0);
+        const last = Math.max(1, m.cb.stops.length - 1);
+        m.cb.stops.forEach((col, si) => grad.addColorStop(si / last, col));
+        ctx.fillStyle = grad;
+        ctx.fillRect(barX, barY0, barW, barH);
+        ctx.strokeStyle = THEME.fg;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(barX, barY0, barW, barH);
+
+        const cbTicks = computeTicks(m.cb.zr, false, m.cb.ticks || 6);
+        ctx.font = "11px sans-serif";
+        ctx.fillStyle = THEME.fg;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        for (const tz of cbTicks) {
+          const fz = dataToFrac(tz, m.cb.zr, false);
+          if (fz === null || fz < -1e-4 || fz > 1 + 1e-4) continue;
+          const sy = barY0 + (1 - fz) * barH;
+          ctx.beginPath();
+          ctx.moveTo(barX + barW, sy);
+          ctx.lineTo(barX + barW + 4, sy);
+          ctx.stroke();
+          ctx.fillText(fmtTick(tz, m.cb.zf), barX + barW + 7, sy);
+        }
+        if (m.cb.label) {
+          ctx.save();
+          ctx.translate(cv.width - 10, barY0 + barH * 0.5);
+          ctx.rotate(Math.PI / 2);
+          ctx.font = "13px sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(m.cb.label, 0, 0);
+          ctx.restore();
+        }
         ctx.textBaseline = "alphabetic";
       }
     };
@@ -2134,5 +2401,55 @@ mod tests {
         }];
         let html = render_multi_chart_html("Tex HTML", &inputs, (1, 1), 10, 10, ChartTheme::light());
         assert!(html.contains("#10b4aa"), "expected sampled texture hex #10b4aa in HTML");
+    }
+
+    #[test]
+    fn html_export_embeds_2d_heatmap_contours_and_2d_3d_colorbars() {
+        use crate::model::Heatmap2D;
+
+        let hm_chart = GridItem::from(
+            SingleChart::new("Spectrogram HTML")
+                .with_heatmap(
+                    Heatmap2D::from_fn((0.0, 2.0), (0.0, 100.0), 8, 6, |t, f| -20.0 * t + 0.1 * f)
+                        .with_label("PSD")
+                        .with_colormap(ColorMap::Inferno)
+                        .with_interpolate(true)
+                        .with_contours(3),
+                )
+                .z_label("Power")
+                .with_z_tick_format(TickFormat::unit_fixed(0, " dB")),
+        );
+
+        let surf_chart = GridItem::from(
+            Chart3D::new("3D Colorbar HTML")
+                .add_surface(
+                    Surface3D::from_fn("Dipole", (-1.0, 1.0), (-1.0, 1.0), 5, 5, |x, y| x - y)
+                        .with_colormap(ColorMap::Coolwarm)
+                        .with_z_range(-2.0, 2.0),
+                )
+                .labels("X", "Y", "Potential")
+                .with_colorbar(true),
+        );
+
+        let inputs = [
+            HtmlTileInput {
+                item: &hm_chart,
+                view_2d: View2DTransform::default(),
+                camera_3d: None,
+            },
+            HtmlTileInput {
+                item: &surf_chart,
+                view_2d: View2DTransform::default(),
+                camera_3d: None,
+            },
+        ];
+
+        let html = render_multi_chart_html("Heatmaps", &inputs, (1, 2), 12, 12, ChartTheme::dark());
+        assert!(html.contains("\"zl\":\"Power\""));
+        assert!(html.contains("\"label\":\"PSD\""));
+        assert!(html.contains("\"contours\":["));
+        assert!(html.contains("\"cb\":{\"zr\":[-2,2]"));
+        assert!(html.contains("#3b4cc0")); // Coolwarm low stop
+        assert_eq!(html.matches("</script>").count(), 1);
     }
 }

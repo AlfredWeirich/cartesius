@@ -482,13 +482,19 @@ fn draw_image_tile<DB: DrawingBackend>(
 mod tests {
     use super::*;
     use crate::model::{
-        Chart3D, ColorMap, LegendPosition, PointData, Series, SeriesStyle, SingleChart, Surface3D,
+        Chart3D, ColorMap, Heatmap2D, LegendPosition, PointData, Series, SeriesStyle, SingleChart,
+        Surface3D, TickFormat,
     };
 
-    /// Builds a mixed 2D/3D sample dashboard (histogram, error bars, legend, and surface) for
-    /// export smoke tests.
+    /// Builds a mixed 2D/3D sample dashboard (histogram, error bars, 2D heatmap with colorbar,
+    /// legend, and 3D surface with colorbar) for export smoke tests.
     fn sample_export_items() -> Vec<GridItem> {
         let c2 = SingleChart::new("Export 2D")
+            .with_heatmap(
+                Heatmap2D::from_fn((0.0, 4.0), (0.0, 3.0), 8, 6, |x, y| x + y)
+                    .with_colormap(ColorMap::Cividis)
+                    .with_contours(3),
+            )
             .add_series(Series::histogram("Dist", &[1.0, 1.5, 2.2, 2.8, 3.5], 3, None))
             .add_series(
                 Series::new(
@@ -503,13 +509,17 @@ mod tests {
             )
             .with_legend_position(LegendPosition::UpperLeft)
             .x_label("X")
-            .y_label("Y");
+            .y_label("Y")
+            .z_label("Z")
+            .with_z_tick_format(TickFormat::fixed(1));
 
         let c3 = Chart3D::new("Export 3D")
             .add_surface(
                 Surface3D::from_fn("z", (-1.0, 1.0), (-1.0, 1.0), 5, 5, |x, y| x * x + y * y)
                     .with_colormap(ColorMap::Viridis),
             )
+            .labels("X", "Y", "Height")
+            .with_colorbar(true)
             .with_legend_position(LegendPosition::Hidden);
 
         vec![GridItem::from(c2), GridItem::from(c3)]

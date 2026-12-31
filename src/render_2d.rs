@@ -24,10 +24,19 @@ use plotters::prelude::*;
 use plotters::style::text_anchor::{HPos, Pos, VPos};
 
 use crate::layout::{
-    View2DTransform, default_log_keys_f32, resolve_2d_bounds_dual_with_view, split_and_clip_polyline,
+    View2DTransform, compute_colorbar_ticks, data_to_screen_frac, default_log_keys_f32,
+    resolve_2d_bounds_dual_with_view, screen_frac_to_data, split_and_clip_polyline,
+    trace_heatmap_contours,
 };
-use crate::model::{LegendPosition, Series, SeriesStyle, SingleChart, TickFormat, YAxis};
+use crate::model::{
+    ColorMap, Heatmap2D, LegendPosition, Series, SeriesStyle, SingleChart, TickFormat, YAxis,
+};
 use crate::theme::ChartTheme;
+
+/// Horizontal gap (in pixels) between the right edge of the chart/Y2 area and the colorbar strip.
+pub(crate) const COLORBAR_GAP_LEFT_PX: i32 = 14;
+/// Width (in pixels) of the vertical scalar gradient rectangle inside a colorbar.
+pub(crate) const COLORBAR_BAR_WIDTH_PX: i32 = 14;
 
 /// Pixel margins `(left, right, top, bottom)` reserved around a 2D plotting area.
 ///
@@ -57,36 +66,66 @@ fn extra_tick_margin_px(fmt: &TickFormat) -> u32 {
     }
 }
 
+/// Computes the horizontal pixel width reserved on the right side of a 2D or 3D tile for a
+/// vertical [`crate::Colorbar`], accounting for wide tick strings and an optional rotated label.
+#[must_use]
+pub(crate) fn colorbar_margin_px(label: Option<&str>, fmt: &TickFormat) -> u32 {
+    let label_w = if label.is_some_and(|s| !s.is_empty()) {
+        22
+    } else {
+        0
+    };
+    (COLORBAR_GAP_LEFT_PX as u32)
+        + (COLORBAR_BAR_WIDTH_PX as u32)
+        + 8
+        + 38
+        + extra_tick_margin_px(fmt)
+        + label_w
+        + 6
+}
+
+/// Returns the horizontal pixel margin reserved on the right side of `chart` for its 2D
+/// [`crate::Colorbar`] (`0` when no colorbar is active).
+#[must_use]
+pub(crate) fn colorbar_margin_2d(chart: &SingleChart) -> u32 {
+    if chart.has_colorbar() {
+        colorbar_margin_px(chart.z_axis_label(), chart.z_tick_format())
+    } else {
+        0
+    }
+}
+
 /// Returns the [`PlotMargins2D`] reserved around a 2D plot area.
 ///
 /// # Defaults
 ///
 /// - `left`: `chart.y_label_area_size()` or `64` px with Y label (`35` px otherwise), widened
 ///   automatically for wide custom [`SingleChart::y_tick_format`] strings.
-/// - `right`: `0` px when `chart.has_secondary_y()` is `false`; otherwise
-///   `chart.y2_label_area_size()` or `64` px with Y2 label (`40` px otherwise), widened
-///   automatically for wide [`SingleChart::y2_tick_format`] strings.
-/// - `top`: `24` px when a non-empty title caption is present (`0` px otherwise).
+/// - `right`: secondary Y2 margin (`0` when unused, else `chart.y2_label_area_size()` or `64`/`40` px)
+///   plus [`colorbar_margin_2d`] (`0` when no colorbar is active).
+/// - `top`: `24` px when a non-empty title caption is present (`0` otherwise).
 /// - `bottom`: `chart.x_label_area_size()` or `45` px when an X-axis label is present (`25` px otherwise).
 #[must_use]
 pub(crate) fn plot_margins_2d(chart: &SingleChart) -> PlotMargins2D {
     let default_left =
         (if chart.y_axis_label.is_some() { 64 } else { 35 }) + extra_tick_margin_px(chart.y_tick_format());
-    let default_right = if !chart.has_secondary_y() {
+    let default_right_y2 = if !chart.has_secondary_y() {
         0
     } else {
         (if chart.y2_axis_label().is_some() { 64 } else { 40 })
             + extra_tick_margin_px(chart.y2_tick_format())
     };
+    let right_y2 = if chart.has_secondary_y() {
+        chart.y2_label_area_size().unwrap_or(default_right_y2)
+    } else {
+        0
+    };
+    let cb_w = colorbar_margin_2d(chart);
     let default_bottom = if chart.x_axis_label.is_some() { 45 } else { 25 };
 
     PlotMargins2D {
         left: chart.y_label_area_size().unwrap_or(default_left),
-        right: if chart.has_secondary_y() {
-            chart.y2_label_area_size().unwrap_or(default_right)
-        } else {
-            0
-        },
+        right: right_y2 + cb_w,
         top: if chart.title.is_empty() { 0 } else { 24 },
         bottom: chart.x_label_area_size().unwrap_or(default_bottom),
     }
@@ -153,6 +192,7 @@ macro_rules! with_chart_ctx {
 ///
 /// Delegates to [`draw_single_chart_with_options`] with `include_native_y_desc = false` because
 /// the `iced` canvas tile renders its rotated Y-axis label directly on the cached `iced` frame.
+#[cfg(test)]
 pub(crate) fn draw_single_chart<DB: DrawingBackend>(
     single_chart: &SingleChart,
     view: View2DTransform,
@@ -177,6 +217,7 @@ fn draw_right_secondary_y_axis<DB, X, Y2>(
     single_chart: &SingleChart,
     fg: RGBColor,
     include_native_y_desc: bool,
+    y2_right_edge_x: i32,
 ) where
     DB: DrawingBackend,
     X: Ranged<ValueType = f32>,
@@ -184,7 +225,6 @@ fn draw_right_secondary_y_axis<DB, X, Y2>(
 {
     let (area_x, area_y) = area.get_pixel_range();
     let (plot_x, plot_y) = plot_area.get_pixel_range();
-    let (area_w, _) = area.dim_in_pixel();
 
     let axis_x = plot_x.end - area_x.start;
     let plot_y0 = plot_y.start - area_y.start;
@@ -241,10 +281,244 @@ fn draw_right_secondary_y_axis<DB, X, Y2>(
             .color(&fg)
             .transform(FontTransform::Rotate90)
             .pos(Pos::new(HPos::Center, VPos::Top));
-        if let Err(err) = area.draw_text(y2_lab, &desc_style, (area_w as i32, (plot_y0 + plot_y1) / 2))
+        if let Err(err) = area.draw_text(y2_lab, &desc_style, (y2_right_edge_x, (plot_y0 + plot_y1) / 2))
         {
             tracing::warn!(?err, "failed to draw rotated secondary Y axis description");
         }
+    }
+}
+
+/// Draws a vertical scalar [`crate::Colorbar`] (gradient strip, 1 px border, tick marks,
+/// formatted tick labels, and optional rotated `+90°` description) onto `area`.
+///
+/// Shared between 2D [`SingleChart`] heatmaps and 3D [`crate::Chart3D`] surfaces across all
+/// `plotters` backends (`iced`, SVG, PNG, and GIF).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_colorbar<DB: DrawingBackend>(
+    area: &DrawingArea<DB, Shift>,
+    strip_x0: i32,
+    bar_y0: i32,
+    bar_y1: i32,
+    colormap: ColorMap,
+    z_range: (f32, f32),
+    log_z: bool,
+    label: Option<&str>,
+    fmt: &TickFormat,
+    target_ticks: usize,
+    theme: &ChartTheme,
+    include_native_label: bool,
+) {
+    let bar_h = bar_y1 - bar_y0;
+    if bar_h < 16 {
+        return;
+    }
+
+    let (area_w, _) = area.dim_in_pixel();
+    let fg = theme.foreground_rgb();
+    let bar_x0 = strip_x0 + COLORBAR_GAP_LEFT_PX;
+    let bar_x1 = bar_x0 + COLORBAR_BAR_WIDTH_PX;
+    if bar_x1 >= area_w as i32 {
+        return;
+    }
+
+    // 1. Vertical colormap gradient from top (t = 1.0, z_max) to bottom (t = 0.0, z_min).
+    let steps = (bar_h as usize).clamp(16, 128);
+    for s in 0..steps {
+        let py0 = bar_y0 + ((s as i32 * bar_h) / steps as i32);
+        let py1 = (bar_y0 + (((s + 1) as i32 * bar_h) / steps as i32)).max(py0 + 1);
+        let t = 1.0 - (s as f32 + 0.5) / steps as f32;
+        let [r, g, b] = colormap.sample(t);
+        if let Err(err) = area.draw(&Rectangle::new(
+            [(bar_x0, py0), (bar_x1, py1.min(bar_y1))],
+            RGBColor(r, g, b).filled(),
+        )) {
+            tracing::warn!(?err, "failed to draw colorbar gradient slice");
+            return;
+        }
+    }
+
+    // 2. Crisp 1 px border around the gradient bar.
+    if let Err(err) = area.draw(&Rectangle::new(
+        [(bar_x0, bar_y0), (bar_x1, bar_y1)],
+        ShapeStyle::from(&fg).stroke_width(1),
+    )) {
+        tracing::warn!(?err, "failed to draw colorbar border");
+    }
+
+    // 3. Nice ticks + left-aligned formatted tick labels.
+    let ticks = compute_colorbar_ticks(z_range, log_z, target_ticks);
+    let tick_stroke = ShapeStyle::from(&fg).stroke_width(1);
+    let mut tick_text_style = ("sans-serif", 12).into_font().color(&fg);
+    tick_text_style.pos = Pos::new(HPos::Left, VPos::Center);
+
+    for val in ticks {
+        let Some(frac) = data_to_screen_frac(val, z_range, log_z) else {
+            continue;
+        };
+        let tick_y = (bar_y1 as f64 - frac * f64::from(bar_h)).round() as i32;
+        let tick_y = tick_y.clamp(bar_y0, bar_y1);
+        if let Err(err) = area.draw(&PathElement::new(
+            [(bar_x1, tick_y), (bar_x1 + 4, tick_y)],
+            tick_stroke,
+        )) {
+            tracing::warn!(?err, "failed to draw colorbar tick mark");
+        }
+        let text = fmt.format(val);
+        if let Err(err) = area.draw_text(&text, &tick_text_style, (bar_x1 + 8, tick_y)) {
+            tracing::warn!(?err, "failed to draw colorbar tick label");
+        }
+    }
+
+    // 4. Optional rotated +90° colorbar description on backends supporting native FontTransform.
+    if include_native_label
+        && let Some(cb_lab) = label
+        && !cb_lab.is_empty()
+    {
+        let desc_style = ("sans-serif", 15)
+            .into_font()
+            .color(&fg)
+            .transform(FontTransform::Rotate90)
+            .pos(Pos::new(HPos::Center, VPos::Top));
+        if let Err(err) = area.draw_text(cb_lab, &desc_style, (area_w as i32, (bar_y0 + bar_y1) / 2)) {
+            tracing::warn!(?err, "failed to draw rotated colorbar description");
+        }
+    }
+}
+
+/// Renders the visible viewport of a [`Heatmap2D`] onto `plot_area` using `plotters` rectangles
+/// (used for headless SVG, PNG, GIF, and initial HTML `<svg>` exports as well as CPU unit tests).
+///
+/// Emits exact data-aligned cell rectangles for discrete (`!interpolate`) grids up to `200 × 200`
+/// visible cells, and falls back to a bounded `<= 180 × 180` screen-space sample grid for
+/// interpolated or very dense fields so vector exports remain compact and gap-free.
+fn draw_heatmap_cpu_cells<DB: DrawingBackend>(
+    plot_area: &DrawingArea<DB, Shift>,
+    hm: &Heatmap2D,
+    bounds: (f32, f32, f32, f32),
+    log_x: bool,
+    log_y: bool,
+) {
+    if hm.is_empty() {
+        return;
+    }
+    let (plot_w, plot_h) = plot_area.dim_in_pixel();
+    if plot_w == 0 || plot_h == 0 {
+        return;
+    }
+    let (xmin, xmax, ymin, ymax) = bounds;
+    let (hx0, hx1) = hm.x_range();
+    let (hy0, hy1) = hm.y_range();
+    if hx1 <= xmin || hx0 >= xmax || hy1 <= ymin || hy0 >= ymax {
+        return;
+    }
+    let z_range = hm.resolved_z_range();
+    let alpha = hm.alpha().clamp(0.05, 1.0);
+
+    let nx = hm.nx();
+    let ny = hm.ny();
+    let dx = (hx1 - hx0) / nx as f32;
+    let dy = (hy1 - hy0) / ny as f32;
+
+    if !hm.interpolate() && nx <= 200 && ny <= 200 {
+        let zs = hm.z_values();
+        for iy in 0..ny {
+            let cy0 = (hy0 + iy as f32 * dy).max(ymin);
+            let cy1 = (hy0 + (iy + 1) as f32 * dy).min(ymax);
+            if cy0 >= cy1 || (log_y && cy0 <= 0.0) {
+                continue;
+            }
+            let (Some(fy0), Some(fy1)) = (
+                data_to_screen_frac(cy0, (ymin, ymax), log_y),
+                data_to_screen_frac(cy1, (ymin, ymax), log_y),
+            ) else {
+                continue;
+            };
+            let py0 = ((1.0 - fy1) * f64::from(plot_h)).floor() as i32;
+            let py1 = (((1.0 - fy0) * f64::from(plot_h)).ceil() as i32).max(py0 + 1);
+
+            for ix in 0..nx {
+                let z = zs[iy * nx + ix];
+                let Some(t) = hm.normalize_z(z, z_range) else {
+                    continue;
+                };
+                let cx0 = (hx0 + ix as f32 * dx).max(xmin);
+                let cx1 = (hx0 + (ix + 1) as f32 * dx).min(xmax);
+                if cx0 >= cx1 || (log_x && cx0 <= 0.0) {
+                    continue;
+                }
+                let (Some(fx0), Some(fx1)) = (
+                    data_to_screen_frac(cx0, (xmin, xmax), log_x),
+                    data_to_screen_frac(cx1, (xmin, xmax), log_x),
+                ) else {
+                    continue;
+                };
+                let px0 = (fx0 * f64::from(plot_w)).floor() as i32;
+                let px1 = ((fx1 * f64::from(plot_w)).ceil() as i32).max(px0 + 1);
+                let [r, g, b] = hm.colormap().sample(t);
+                let fill = RGBColor(r, g, b).mix(alpha).filled();
+                if let Err(err) = plot_area.draw(&Rectangle::new([(px0, py0), (px1, py1)], fill)) {
+                    tracing::warn!(?err, "failed to draw discrete 2D heatmap cell");
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    let grid_w = plot_w.min(180);
+    let grid_h = plot_h.min(180);
+    for gy in 0..grid_h {
+        let py0 = ((gy * plot_h) / grid_h) as i32;
+        let py1 = (((gy + 1) * plot_h) / grid_h) as i32;
+        let py1 = py1.max(py0 + 1);
+        let fy = 1.0 - (f64::from(gy) + 0.5) / f64::from(grid_h);
+        let data_y = screen_frac_to_data(fy, (ymin, ymax), log_y);
+        if data_y < hy0 || data_y > hy1 {
+            continue;
+        }
+        for gx in 0..grid_w {
+            let fx = (f64::from(gx) + 0.5) / f64::from(grid_w);
+            let data_x = screen_frac_to_data(fx, (xmin, xmax), log_x);
+            let Some([r, g, b, _]) = hm.sample_rgba(data_x, data_y, z_range) else {
+                continue;
+            };
+            let px0 = ((gx * plot_w) / grid_w) as i32;
+            let px1 = (((gx + 1) * plot_w) / grid_w) as i32;
+            let px1 = px1.max(px0 + 1);
+            let fill = RGBColor(r, g, b).mix(alpha).filled();
+            if let Err(err) = plot_area.draw(&Rectangle::new([(px0, py0), (px1, py1)], fill)) {
+                tracing::warn!(?err, "failed to draw sampled 2D heatmap cell");
+                return;
+            }
+        }
+    }
+}
+
+/// Draws viewport-clipped Marching-Squares iso-contour lines for `hm` into `chart`.
+fn draw_heatmap_contours<DB, CTX>(
+    chart: &mut ChartContext<DB, CTX>,
+    hm: &Heatmap2D,
+    bounds: (f32, f32, f32, f32),
+    log_x: bool,
+    log_y: bool,
+    theme: &ChartTheme,
+) where
+    DB: DrawingBackend,
+    CTX: CoordTranslate,
+    CTX::From: From<(f32, f32)> + Clone + 'static,
+{
+    let segments = trace_heatmap_contours(hm, bounds, log_x, log_y);
+    if segments.is_empty() {
+        return;
+    }
+    let [r, g, b] = hm.contour_color().unwrap_or(theme.foreground);
+    let style = RGBColor(r, g, b).mix(hm.contour_alpha()).stroke_width(1);
+    if let Err(err) = chart.draw_series(segments.into_iter().map(|(a, b)| {
+        let ca: CTX::From = a.into();
+        let cb: CTX::From = b.into();
+        PathElement::new([ca, cb], style)
+    })) {
+        tracing::warn!(?err, "failed to draw 2D heatmap contour lines");
     }
 }
 
@@ -257,22 +531,70 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
     theme: &ChartTheme,
     include_native_y_desc: bool,
 ) {
-    if let Some(bg) = theme.background_rgb()
+    draw_single_chart_with_heatmap_mode(
+        single_chart,
+        view,
+        area,
+        theme,
+        include_native_y_desc,
+        false,
+    );
+}
+
+/// Renders a single 2D chart into `area`, optionally skipping background and CPU heatmap fills
+/// when `iced` renders the tile background via its parent `container` and the [`Heatmap2D`]
+/// via the synchronous `wgpu` shader layer underneath.
+pub(crate) fn draw_single_chart_with_heatmap_mode<DB: DrawingBackend>(
+    single_chart: &SingleChart,
+    view: View2DTransform,
+    area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
+    include_native_y_desc: bool,
+    skip_background_and_heatmap: bool,
+) {
+    if !skip_background_and_heatmap
+        && let Some(bg) = theme.background_rgb()
         && let Err(err) = area.fill(&bg)
     {
         tracing::warn!(?err, "failed to fill 2D chart background");
     }
 
-    let ((xmin, xmax), (ymin, ymax), y2_bounds_opt) =
-        resolve_2d_bounds_dual_with_view(single_chart, view);
+    let (area_w, area_h) = area.dim_in_pixel();
+    let margins = plot_margins_2d(single_chart);
+    let cb_w = colorbar_margin_2d(single_chart);
+    let right_y2 = margins.right.saturating_sub(cb_w);
     let fg = theme.foreground_rgb();
 
-    let mut cb = ChartBuilder::on(area);
-    if !single_chart.title.is_empty() {
-        cb.caption(&single_chart.title, ("sans-serif", 18).into_font().color(&fg));
-    }
+    // Reserve an exact `margins.top` header strip for the chart caption (so `plot_area` starts at
+    // `y = margins.top` deterministically across every backend, matching GPU shaders and overlays)
+    // and split off any `cb_w` right-hand strip for the vertical Colorbar.
+    let body_area = if margins.top > 0 && area_h > margins.top {
+        let (header_area, rest) = area.split_vertically(margins.top);
+        let mut title_style = ("sans-serif", 18).into_font().color(&fg);
+        title_style.pos = Pos::new(HPos::Center, VPos::Center);
+        if let Err(err) = header_area.draw_text(
+            &single_chart.title,
+            &title_style,
+            ((area_w / 2) as i32, (margins.top / 2) as i32),
+        ) {
+            tracing::warn!(?err, "failed to draw 2D chart title");
+        }
+        rest
+    } else {
+        area.clone()
+    };
 
-    let margins = plot_margins_2d(single_chart);
+    let chart_area = if cb_w > 0 && area_w > cb_w + margins.left + 10 {
+        let (left_chart, _) = body_area.split_horizontally(area_w - cb_w);
+        left_chart
+    } else {
+        body_area
+    };
+
+    let ((xmin, xmax), (ymin, ymax), y2_bounds_opt) =
+        resolve_2d_bounds_dual_with_view(single_chart, view);
+
+    let mut cb = ChartBuilder::on(&chart_area);
     let x_fmt_fn = |v: &f32| single_chart.x_tick_format().format(*v);
     let y_fmt_fn = |v: &f32| single_chart.y_tick_format().format(*v);
 
@@ -281,7 +603,7 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
     with_chart_ctx!(
         cb.x_label_area_size(margins.bottom)
             .y_label_area_size(margins.left)
-            .right_y_label_area_size(margins.right),
+            .right_y_label_area_size(right_y2),
         xmin..xmax,
         ymin..ymax,
         single_chart.log_x(),
@@ -289,14 +611,21 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
         single_chart.log_x_key_points(),
         single_chart.log_y_key_points(),
         |chart| {
-            // Configure and draw the primary X/Y1 mesh and all primary-Y series on any deref target
-            // (`ChartContext` or `DualCoordChartContext`). In dual-Y mode we call
-            // `chart.set_secondary_coord(...)` BEFORE `configure_mesh()`, which swaps the right-hand
-            // label area out of the primary context so primary Y1 ticks never draw on the right
-            // Y2 axis. The right Y2 axis and its ticks are then rendered uniformly via
-            // `draw_right_secondary_y_axis`.
             macro_rules! draw_primary_mesh_and_series {
                 ($ctx:expr, $target:expr) => {{
+                    if !skip_background_and_heatmap
+                        && let Some(hm) = single_chart.heatmap()
+                    {
+                        let hm_area = $ctx.plotting_area().strip_coord_spec();
+                        draw_heatmap_cpu_cells(
+                            &hm_area,
+                            hm,
+                            (xmin, xmax, ymin, ymax),
+                            single_chart.log_x(),
+                            single_chart.log_y(),
+                        );
+                    }
+
                     let mut mesh = $ctx.configure_mesh();
                     if let Some(x_lab) = &single_chart.x_axis_label {
                         mesh.x_desc(x_lab);
@@ -346,6 +675,19 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
                         return;
                     }
 
+                    if let Some(hm) = single_chart.heatmap()
+                        && hm.has_contours()
+                    {
+                        draw_heatmap_contours(
+                            $target,
+                            hm,
+                            (xmin, xmax, ymin, ymax),
+                            single_chart.log_x(),
+                            single_chart.log_y(),
+                            theme,
+                        );
+                    }
+
                     for (k, series) in single_chart.series.iter().enumerate() {
                         if series.y_axis() == YAxis::Primary {
                             let default_color = resolve_series_color(series.style, k);
@@ -379,6 +721,7 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
 
     // Draw secondary Y-axis ticks (uniformly left-aligned) and all secondary Y-axis series inside
     // the identical plotting area so linear and log Y2 axes work uniformly across all backends.
+    let y2_right_edge_x = area_w.saturating_sub(cb_w) as i32;
     if let Some((y2min, y2max)) = y2_bounds_opt {
         let mut sec_cb = ChartBuilder::on(&plot_area);
         with_chart_ctx!(
@@ -398,6 +741,7 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
                     single_chart,
                     fg,
                     include_native_y_desc,
+                    y2_right_edge_x,
                 );
                 for (k, series) in single_chart.series.iter().enumerate() {
                     if series.y_axis() == YAxis::Secondary {
@@ -413,6 +757,29 @@ pub(crate) fn draw_single_chart_with_options<DB: DrawingBackend>(
                     }
                 }
             }
+        );
+    }
+
+    if single_chart.has_colorbar()
+        && let Some(hm) = single_chart.heatmap()
+    {
+        let (_, area_y) = area.get_pixel_range();
+        let (_, plot_y) = plot_area.get_pixel_range();
+        let bar_y0 = plot_y.start - area_y.start;
+        let bar_y1 = plot_y.end - area_y.start;
+        draw_colorbar(
+            area,
+            y2_right_edge_x,
+            bar_y0,
+            bar_y1,
+            hm.colormap(),
+            hm.resolved_z_range(),
+            hm.log_z(),
+            single_chart.z_axis_label(),
+            single_chart.z_tick_format(),
+            single_chart.colorbar().ticks().unwrap_or(6),
+            theme,
+            include_native_y_desc,
         );
     }
 
@@ -1465,6 +1832,42 @@ mod tests {
             "expected disabling grid entirely to draw fewer <line> elements ({} vs {})",
             count_lines(&no_grid_svg),
             count_lines(&coarse_svg)
+        );
+    }
+
+    #[test]
+    fn draw_single_chart_renders_2d_heatmap_contours_and_colorbar_to_svg() {
+        let hm = Heatmap2D::from_fn((-2.0, 2.0), (-2.0, 2.0), 12, 12, |x, y| x * x - y * y)
+            .with_colormap(ColorMap::Coolwarm)
+            .with_z_range(-4.0, 4.0)
+            .with_contours(5);
+        let chart = SingleChart::new("Saddle Field")
+            .with_heatmap(hm)
+            .x_label("X")
+            .y_label("Y")
+            .z_label("Potential")
+            .with_z_tick_format(TickFormat::unit_fixed(1, " V"));
+
+        let margins = plot_margins_2d(&chart);
+        assert!(margins.right >= 80, "expected colorbar right margin, got {}", margins.right);
+
+        let mut svg = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg, (640, 440)).into_drawing_area();
+            draw_single_chart_with_options(
+                &chart,
+                View2DTransform::default(),
+                &root,
+                &ChartTheme::light(),
+                true,
+            );
+            root.present().expect("present heatmap svg");
+        }
+        assert!(svg.contains("Potential"), "expected rotated colorbar label in SVG");
+        assert!(svg.contains("0.0 V"), "expected formatted 0.0 V colorbar tick in SVG");
+        assert!(
+            svg.matches("<rect ").count() > 140,
+            "expected discrete heatmap cells + colorbar rects in SVG"
         );
     }
 }

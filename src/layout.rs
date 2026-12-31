@@ -18,7 +18,9 @@
 
 use std::collections::VecDeque;
 
-use crate::model::{Chart3D, Point3D, PointData, Series, SeriesStyle, SingleChart, YAxis};
+use crate::model::{
+    Chart3D, Heatmap2D, Point3D, PointData, Series, SeriesStyle, SingleChart, YAxis,
+};
 
 /// A `(min, max)` coordinate interval for a single axis.
 pub(crate) type AxisBounds = (f32, f32);
@@ -148,6 +150,42 @@ pub(crate) fn bounds_for_chart_dual(
     let mut has_y1 = false;
     let mut has_y2 = false;
 
+    // Seed X and primary Y bounds from an attached Heatmap2D (if valid for active linear/log axes).
+    // Heatmap domains fit tightly edge-to-edge against the axes unless overlaid series extend beyond them.
+    let mut hm_x_domain: Option<AxisBounds> = None;
+    let mut hm_y1_domain: Option<AxisBounds> = None;
+    if let Some(hm) = chart.heatmap().filter(|h| !h.is_empty()) {
+        let (hx0, hx1) = hm.x_range();
+        if need_x && hx0.is_finite() && hx1.is_finite() && hx0 < hx1 && (!log_x || hx1 > 0.0) {
+            let eff_x0 = if log_x && hx0 <= 0.0 {
+                (hx1 * 1e-3).max(f32::MIN_POSITIVE)
+            } else {
+                hx0
+            };
+            if eff_x0 < hx1 {
+                xmin = xmin.min(eff_x0);
+                xmax = xmax.max(hx1);
+                has_x = true;
+                hm_x_domain = Some((eff_x0, hx1));
+            }
+        }
+
+        let (hy0, hy1) = hm.y_range();
+        if need_y1 && hy0.is_finite() && hy1.is_finite() && hy0 < hy1 && (!log_y1 || hy1 > 0.0) {
+            let eff_y0 = if log_y1 && hy0 <= 0.0 {
+                (hy1 * 1e-3).max(f32::MIN_POSITIVE)
+            } else {
+                hy0
+            };
+            if eff_y0 < hy1 {
+                y1min = y1min.min(eff_y0);
+                y1max = y1max.max(hy1);
+                has_y1 = true;
+                hm_y1_domain = Some((eff_y0, hy1));
+            }
+        }
+    }
+
     for series in &chart.series {
         let is_sec = series.y_axis() == YAxis::Secondary;
         let eff_log_y = if is_sec { log_y2 } else { log_y1 };
@@ -223,8 +261,14 @@ pub(crate) fn bounds_for_chart_dual(
         }
     }
 
-    let x_bounds = has_x.then(|| pad_axis(xmin, xmax, log_x));
-    let y1_bounds = has_y1.then(|| pad_axis(y1min, y1max, log_y1));
+    let x_bounds = has_x.then(|| match hm_x_domain {
+        Some((hx0, hx1)) if xmin >= hx0 && xmax <= hx1 => (hx0, hx1),
+        _ => pad_axis(xmin, xmax, log_x),
+    });
+    let y1_bounds = has_y1.then(|| match hm_y1_domain {
+        Some((hy0, hy1)) if y1min >= hy0 && y1max <= hy1 => (hy0, hy1),
+        _ => pad_axis(y1min, y1max, log_y1),
+    });
     let y2_bounds = has_y2.then(|| pad_axis(y2min, y2max, log_y2));
     (x_bounds, y1_bounds, y2_bounds)
 }
@@ -734,6 +778,219 @@ pub(crate) fn default_log_keys_f32(min: f32, max: f32) -> Vec<f32> {
         keys.extend([min, max]);
     }
     keys
+}
+
+/// Computes human-friendly scalar Z tick values along `[z_min, z_max]` for a [`crate::Colorbar`].
+///
+/// Generates 1-2-2.5-5-10 steps on linear scales and 1-2-5 decade steps (falling back to pure
+/// powers of 10 over wide decade spans) on logarithmic scales.
+#[must_use]
+pub(crate) fn compute_colorbar_ticks(
+    z_range: AxisBounds,
+    log_z: bool,
+    target_count: usize,
+) -> Vec<f32> {
+    let (lo, hi) = z_range;
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Vec::new();
+    }
+    let target = target_count.clamp(2, 24);
+
+    if log_z {
+        if lo <= 0.0 || hi <= 0.0 {
+            return Vec::new();
+        }
+        let all = default_log_keys_f32(lo, hi);
+        if all.len() <= target * 2 {
+            return all;
+        }
+        // Over wide decade spans, keep pure powers of 10 (`10^e`).
+        let e_min = (f64::from(lo).log10().floor() as i32).clamp(-37, 38);
+        let e_max = (f64::from(hi).log10().ceil() as i32).clamp(-37, 38);
+        let step_e = ((e_max - e_min) as usize).div_ceil(target).max(1) as i32;
+        let mut decades = Vec::new();
+        let mut e = e_min;
+        while e <= e_max {
+            let v = 10_f64.powi(e) as f32;
+            if v.is_finite() && v >= lo && v <= hi {
+                decades.push(v);
+            }
+            e += step_e;
+        }
+        return if decades.is_empty() {
+            vec![lo, hi]
+        } else {
+            decades
+        };
+    }
+
+    let span = f64::from(hi) - f64::from(lo);
+    let raw_step = span / (target.saturating_sub(1).max(1)) as f64;
+    if !raw_step.is_finite() || raw_step <= 0.0 {
+        return vec![lo, hi];
+    }
+    let mag = 10_f64.powf(raw_step.log10().floor());
+    let norm = raw_step / mag;
+    let nice_mult = if norm <= 1.3 {
+        1.0
+    } else if norm <= 2.2 {
+        2.0
+    } else if norm <= 3.5 {
+        2.5
+    } else if norm <= 7.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = nice_mult * mag;
+    let start_idx = (f64::from(lo) / step - 1e-7).ceil();
+    let end_idx = (f64::from(hi) / step + 1e-7).floor();
+
+    let mut ticks = Vec::new();
+    let mut k = start_idx;
+    while k <= end_idx && ticks.len() < 32 {
+        let mut v = (k * step) as f32;
+        if f64::from(v.abs()) < step * 1e-6 {
+            v = 0.0;
+        }
+        if v.is_finite() {
+            ticks.push(v.clamp(lo, hi));
+        }
+        k += 1.0;
+    }
+    if ticks.is_empty() {
+        ticks.extend([lo, hi]);
+    }
+    ticks
+}
+
+/// Traces viewport-clipped 2D iso-contour segments across a [`Heatmap2D`] using Marching Squares
+/// with an asymptotic center-average saddle decider.
+#[must_use]
+pub(crate) fn trace_heatmap_contours(
+    hm: &Heatmap2D,
+    bounds: (f32, f32, f32, f32),
+    log_x: bool,
+    log_y: bool,
+) -> Vec<((f32, f32), (f32, f32))> {
+    if !hm.has_contours() || hm.is_empty() {
+        return Vec::new();
+    }
+    let z_range = hm.resolved_z_range();
+    let levels = hm.resolved_contour_levels(z_range);
+    if levels.is_empty() {
+        return Vec::new();
+    }
+
+    let (xmin, xmax, ymin, ymax) = bounds;
+    let (hx0, hx1) = hm.x_range();
+    let (hy0, hy1) = hm.y_range();
+    let nx = hm.nx();
+    let ny = hm.ny();
+    let zs = hm.z_values();
+    let dx = (hx1 - hx0) / nx as f32;
+    let dy = (hy1 - hy0) / ny as f32;
+
+    let interp = |a: f32, b: f32, za: f32, zb: f32, iso: f32| -> f32 {
+        let denom = zb - za;
+        let t = if denom.abs() > 1e-12 {
+            ((iso - za) / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        a + t * (b - a)
+    };
+
+    let mut segments = Vec::new();
+    for iy in 0..(ny - 1) {
+        let y0 = hy0 + (iy as f32 + 0.5) * dy;
+        let y1 = hy0 + (iy as f32 + 1.5) * dy;
+        if y1 < ymin || y0 > ymax || (log_y && y1 <= 0.0) {
+            continue;
+        }
+
+        for ix in 0..(nx - 1) {
+            let x0 = hx0 + (ix as f32 + 0.5) * dx;
+            let x1 = hx0 + (ix as f32 + 1.5) * dx;
+            if x1 < xmin || x0 > xmax || (log_x && x1 <= 0.0) {
+                continue;
+            }
+
+            let z00 = zs[iy * nx + ix];
+            let z10 = zs[iy * nx + ix + 1];
+            let z11 = zs[(iy + 1) * nx + ix + 1];
+            let z01 = zs[(iy + 1) * nx + ix];
+            if !z00.is_finite() || !z10.is_finite() || !z11.is_finite() || !z01.is_finite() {
+                continue;
+            }
+
+            let q_min = z00.min(z10).min(z11).min(z01);
+            let q_max = z00.max(z10).max(z11).max(z01);
+            let z_center = 0.25 * (z00 + z10 + z11 + z01);
+
+            for &iso in &levels {
+                if iso < q_min || iso > q_max {
+                    continue;
+                }
+                let mask = u8::from(z00 >= iso)
+                    | (u8::from(z10 >= iso) << 1)
+                    | (u8::from(z11 >= iso) << 2)
+                    | (u8::from(z01 >= iso) << 3);
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+
+                // Edge mid/interpolated crossings: 0 = bottom, 1 = right, 2 = top, 3 = left.
+                let edge_pt = |edge: u8| -> (f32, f32) {
+                    match edge {
+                        0 => (interp(x0, x1, z00, z10, iso), y0),
+                        1 => (x1, interp(y0, y1, z10, z11, iso)),
+                        2 => (interp(x0, x1, z01, z11, iso), y1),
+                        _ => (x0, interp(y0, y1, z00, z01, iso)),
+                    }
+                };
+
+                let pairs: &[(u8, u8)] = match mask {
+                    1 | 14 => &[(3, 0)],
+                    2 | 13 => &[(0, 1)],
+                    3 | 12 => &[(3, 1)],
+                    4 | 11 => &[(1, 2)],
+                    6 | 9 => &[(0, 2)],
+                    7 | 8 => &[(3, 2)],
+                    5 => {
+                        if z_center >= iso {
+                            &[(3, 2), (0, 1)]
+                        } else {
+                            &[(3, 0), (1, 2)]
+                        }
+                    }
+                    10 => {
+                        if z_center >= iso {
+                            &[(3, 0), (1, 2)]
+                        } else {
+                            &[(3, 2), (0, 1)]
+                        }
+                    }
+                    _ => &[],
+                };
+
+                for &(ea, eb) in pairs {
+                    let pa = edge_pt(ea);
+                    let pb = edge_pt(eb);
+                    if (log_x && (pa.0 <= 0.0 || pb.0 <= 0.0))
+                        || (log_y && (pa.1 <= 0.0 || pb.1 <= 0.0))
+                    {
+                        continue;
+                    }
+                    if let Some(clipped) = clip_segment_to_rect(pa, pb, bounds) {
+                        segments.push(clipped);
+                    }
+                }
+            }
+        }
+    }
+
+    segments
 }
 
 /// Clips a 2D line segment `(p0, p1)` against the axis-aligned rectangle `bounds = (xmin, xmax, ymin, ymax)`
@@ -1513,5 +1770,40 @@ mod tests {
         assert_eq!(m_sec.series_label, "S");
         assert_eq!(m_sec.y_axis, YAxis::Secondary);
         assert!((m_sec.y - 1800.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn heatmap_bounds_contours_and_colorbar_ticks_behave_deterministically() {
+        let hm = Heatmap2D::from_fn((-2.0, 2.0), (-2.0, 2.0), 20, 20, |x, y| x * x + y * y)
+            .with_contour_levels(vec![1.0]);
+        let chart = SingleChart::new("Radial").with_heatmap(hm.clone());
+
+        // Heatmap-only chart resolves tight edge-to-edge domain bounds without 5% padding
+        let (xr, yr) = resolve_2d_bounds(&chart);
+        assert_eq!(xr, (-2.0, 2.0));
+        assert_eq!(yr, (-2.0, 2.0));
+
+        // Marching Squares traces a closed ring of segments around r^2 = 1.0
+        let segs = trace_heatmap_contours(&hm, (-2.0, 2.0, -2.0, 2.0), false, false);
+        assert!(
+            segs.len() >= 16,
+            "expected circular contour segments, got {}",
+            segs.len()
+        );
+        for (p0, p1) in &segs {
+            let r0 = (p0.0 * p0.0 + p0.1 * p0.1).sqrt();
+            let r1 = (p1.0 * p1.0 + p1.1 * p1.1).sqrt();
+            assert!((r0 - 1.0).abs() < 0.15, "r0 off circle: {r0}");
+            assert!((r1 - 1.0).abs() < 0.15, "r1 off circle: {r1}");
+        }
+
+        // Nice linear and logarithmic colorbar ticks stay in bounds
+        let lin_ticks = compute_colorbar_ticks((-60.0, 0.0), false, 6);
+        assert!(lin_ticks.contains(&0.0));
+        assert!(lin_ticks.contains(&-60.0));
+
+        let log_ticks = compute_colorbar_ticks((0.01, 100.0), true, 5);
+        assert!(log_ticks.contains(&1.0));
+        assert!(log_ticks.contains(&10.0));
     }
 }

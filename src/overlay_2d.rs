@@ -118,8 +118,14 @@ pub(crate) fn draw_2d_overlay(
                     (true, YAxis::Primary) => (chart.y_tick_format(), "y1"),
                     (true, YAxis::Secondary) => (chart.y2_tick_format(), "y2"),
                 };
-                let line2 =
+                let mut line2 =
                     format_point_coords_with(m.x, m.y, m.y_err, chart.x_tick_format(), y_fmt, y_tag);
+                if m.y_axis == YAxis::Primary
+                    && let Some(z) = chart.heatmap().and_then(|hm| hm.sample_value(m.x, m.y))
+                {
+                    line2.push_str("   z: ");
+                    line2.push_str(&chart.z_tick_format().format(z));
+                }
                 draw_tooltip(
                     frame,
                     Point::new(m.screen_x, m.screen_y),
@@ -133,22 +139,45 @@ pub(crate) fn draw_2d_overlay(
                 let fy = f64::from(1.0 - (y - plot_y0) / plot_h);
                 let data_x = screen_frac_to_data(fx, x_range, chart.log_x());
                 let data_y1 = screen_frac_to_data(fy, y_range, chart.log_y());
-                let line = if let Some(y2_range) = y2_range_opt {
-                    let data_y2 = screen_frac_to_data(fy, y2_range, chart.log_y2());
-                    format!(
-                        "x: {}   y1: {}   y2: {}",
+                let hm_sample = chart.heatmap().and_then(|hm| {
+                    hm.sample_value(data_x, data_y1)
+                        .map(|z| (hm.label.as_str(), z))
+                });
+                let header = hm_sample
+                    .and_then(|(lbl, _)| (!lbl.is_empty()).then_some(lbl));
+                let line = match (y2_range_opt, hm_sample) {
+                    (Some(y2_range), Some((_, z))) => {
+                        let data_y2 = screen_frac_to_data(fy, y2_range, chart.log_y2());
+                        format!(
+                            "x: {}   y1: {}   y2: {}   z: {}",
+                            chart.x_tick_format().format(data_x),
+                            chart.y_tick_format().format(data_y1),
+                            chart.y2_tick_format().format(data_y2),
+                            chart.z_tick_format().format(z),
+                        )
+                    }
+                    (Some(y2_range), None) => {
+                        let data_y2 = screen_frac_to_data(fy, y2_range, chart.log_y2());
+                        format!(
+                            "x: {}   y1: {}   y2: {}",
+                            chart.x_tick_format().format(data_x),
+                            chart.y_tick_format().format(data_y1),
+                            chart.y2_tick_format().format(data_y2),
+                        )
+                    }
+                    (None, Some((_, z))) => format!(
+                        "x: {}   y: {}   z: {}",
                         chart.x_tick_format().format(data_x),
                         chart.y_tick_format().format(data_y1),
-                        chart.y2_tick_format().format(data_y2),
-                    )
-                } else {
-                    format!(
+                        chart.z_tick_format().format(z),
+                    ),
+                    (None, None) => format!(
                         "x: {}   y: {}",
                         chart.x_tick_format().format(data_x),
                         chart.y_tick_format().format(data_y1),
-                    )
+                    ),
                 };
-                draw_tooltip(frame, Point::new(x, y), plot_rect, None, &line, theme);
+                draw_tooltip(frame, Point::new(x, y), plot_rect, header, &line, theme);
             }
         }
         Hover2D::LinkedX { data_x } => {

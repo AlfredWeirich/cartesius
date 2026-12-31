@@ -2,8 +2,20 @@
 
 All notable changes to `cartesius` will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+
+## [0.3.11] - 2026-12-31
+
+### Added
+- Scientific 2D scalar heatmaps (`Heatmap2D`), vertical 2D/3D numerical colorbars (`Colorbar`), Marching-Squares iso-contour lines, and expanded scientific color palettes (`ColorMap`):
+  - `Heatmap2D` (`from_fn`, `try_from_grid`, `flip_y`, `set_z_values`, zero-allocation `push_column` for scrolling waterfall spectrograms, `with_interpolate`, `with_z_range` / `try_with_z_range`, `with_log_z`, `with_alpha`, `with_contours`, `with_contour_levels`, `with_contour_color`, `with_contour_alpha`, and `sample_value`) attached to `SingleChart` via `with_heatmap` / `set_heatmap` / `heatmap` / `heatmap_mut`.
+  - Synchronous, flicker-free `wgpu` 2D heatmap shader (`src/shader_heatmap.rs`) with per-tile in-place `wgpu::Texture` reuse, per-pixel linear/logarithmic X/Y viewport warping, crisp discrete cell lookup or `NaN`-safe bilinear interpolation, overlaid 2D series & Marching-Squares contours, and live `(x, y, z)` hover tooltips.
+  - Shared vertical `Colorbar` (`Colorbar::new`, `Colorbar::labeled`, `with_label`, `with_tick_format`, `with_ticks`) across both 2D `SingleChart` (`with_colorbar`, `with_colorbar_config`, `z_label`, `with_z_tick_format`) and 3D `Chart3D` (`with_colorbar`, `with_colorbar_label`, `with_colorbar_config`, plus `Surface3D::with_z_range` / `try_with_z_range`).
+  - Expanded `ColorMap` with `Inferno` (spectrograms/intensity), `Coolwarm` (diverging zero-centered potentials/correlations), and `Cividis` (colorblind-safe perceptual ramp).
+  - Full export parity across headless `SVG`, `PNG`, `GIF`, `AnimatedGif` (`MultiChart::export`) and standalone interactive HTML5/SVG browser exports (`to_html`, `save_html`, `show_in_browser`, including live browser `(x, y, z)` heatmap hover tooltips and 2D/3D colorbars).
+- Two new runnable scientific examples:
+  - `examples/heatmap_science.rs` (2×2 showcase: STFT chirp spectrogram + overlaid ridge, electrostatic dipole potential + Marching-Squares equipotential contours, discrete `6 × 6` sensor correlation matrix with categorical ticks, and 3D Laguerre–Gauss optical vortex mode with 3D colorbar).
+  - `examples/live_spectrogram.rs` (~30 FPS live linked oscilloscope and scrolling waterfall spectrogram with interactive palette, bilinear/discrete filter, contour, theme, and HTML snapshot controls).
 
 ## [0.3.10] - 2026-12-23
 

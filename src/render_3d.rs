@@ -13,7 +13,9 @@ use plotters::style::text_anchor::{HPos, Pos, VPos};
 
 use crate::layout::{bounds_for_chart_3d, split_and_clip_polyline_3d, transform_bounds_3d};
 use crate::model::{Chart3D, SeriesStyle};
-use crate::render_2d::{LegendEntry, LegendSwatch, draw_legend_box};
+use crate::render_2d::{
+    LegendEntry, LegendSwatch, colorbar_margin_px, draw_colorbar, draw_legend_box,
+};
 use crate::theme::ChartTheme;
 
 /// Maximum safe `plotters` projection scale on square tiles so a rotated 3D cube never hits
@@ -255,30 +257,35 @@ fn clamp_axis_label_pos(
     )
 }
 
-/// Renders a single 3D chart into `area` using `camera` and `theme`.
-///
-/// Zooming and panning transform the visible 3D data volume in world space while keeping the
-/// projection scale inside `0.1..=MAX_SAFE_PROJECTION_SCALE`, and clip scatter/line geometry
-/// cleanly against the visible 3D box so points and lines never stick to viewport edges.
-///
-/// # Arguments
-///
-/// - `chart`: The 3D chart model containing series, axis labels, and title.
-/// - `camera`: Effective [`Camera3DView`] combining base orientation with local interactive deltas.
-/// - `area`: Target `plotters` drawing area for this tile.
-/// - `theme`: Active [`ChartTheme`] for background, axes, labels, and legend styling.
+/// Returns the horizontal pixel width reserved on the right side of a [`Chart3D`] tile for its
+/// 3D [`crate::Colorbar`] (`0` when no 3D colorbar is active).
+#[must_use]
+pub(crate) fn colorbar_margin_3d(chart: &Chart3D) -> u32 {
+    if chart.has_colorbar() {
+        colorbar_margin_px(
+            chart.effective_colorbar_label(),
+            chart.effective_colorbar_tick_format(),
+        )
+    } else {
+        0
+    }
+}
+
+/// Renders a single 3D chart into `area` using `camera` and `theme` (including native rotated
+/// colorbar labels for headless SVG, PNG, and GIF exports).
 pub(crate) fn draw_single_chart_3d<DB: DrawingBackend>(
     chart: &Chart3D,
     camera: Camera3DView,
     area: &DrawingArea<DB, Shift>,
     theme: &ChartTheme,
 ) {
-    let _ = draw_single_chart_3d_with_options(chart, camera, area, theme, false);
+    let _ = draw_single_chart_3d_full(chart, camera, area, theme, false, true);
 }
 
 /// Renders a [`Chart3D`] onto `area`, optionally skipping CPU quad rendering for textured surfaces
 /// (when the `wgpu` shader layer renders them natively in `iced`), and returns the exact
 /// `plotters` plotting-area pixel range `(x_range, y_range)` for GPU alignment.
+#[cfg(test)]
 pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
     chart: &Chart3D,
     camera: Camera3DView,
@@ -286,11 +293,39 @@ pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
     theme: &ChartTheme,
     skip_textured_surfaces: bool,
 ) -> Option<(std::ops::Range<i32>, std::ops::Range<i32>)> {
+    draw_single_chart_3d_full(
+        chart,
+        camera,
+        area,
+        theme,
+        skip_textured_surfaces,
+        !skip_textured_surfaces,
+    )
+}
+
+/// Full 3D renderer allowing `iced` tiles (`include_native_cb_label = false`) to draw rotated
+/// colorbar titles directly on the `iced` canvas while headless SVG/PNG/GIF exports
+/// (`include_native_cb_label = true`) render them via `plotters`' `FontTransform::Rotate90`.
+pub(crate) fn draw_single_chart_3d_full<DB: DrawingBackend>(
+    chart: &Chart3D,
+    camera: Camera3DView,
+    area: &DrawingArea<DB, Shift>,
+    theme: &ChartTheme,
+    skip_textured_surfaces: bool,
+    include_native_cb_label: bool,
+) -> Option<(std::ops::Range<i32>, std::ops::Range<i32>)> {
     if let Some(bg) = theme.background_rgb()
         && let Err(err) = area.fill(&bg)
     {
         tracing::warn!(?err, "failed to fill 3D chart background");
     }
+
+    let (tile_w, tile_h) = area.dim_in_pixel();
+    let cb_w = if tile_w > 180 {
+        colorbar_margin_3d(chart)
+    } else {
+        0
+    };
 
     let fg = theme.foreground_rgb();
     let mut cb = ChartBuilder::on(area);
@@ -305,7 +340,7 @@ pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
         .margin_top(MARGIN_3D_TOP)
         .margin_bottom(MARGIN_3D_BOTTOM)
         .margin_left(MARGIN_3D_LEFT)
-        .margin_right(MARGIN_3D_RIGHT)
+        .margin_right(MARGIN_3D_RIGHT + cb_w)
         .build_cartesian_3d(x_min..x_max, y_min..y_max, z_min..z_max)
     {
         Ok(ctx) => ctx,
@@ -404,18 +439,7 @@ pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
             continue;
         }
 
-        let mut z_lo = f32::INFINITY;
-        let mut z_hi = f32::NEG_INFINITY;
-        for &z in zs {
-            if z.is_finite() {
-                z_lo = z_lo.min(z);
-                z_hi = z_hi.max(z);
-            }
-        }
-        if !z_lo.is_finite() || !z_hi.is_finite() {
-            z_lo = z_min;
-            z_hi = z_max;
-        }
+        let (z_lo, z_hi) = surface.resolved_z_range();
         let z_span = z_hi - z_lo;
 
         if skip_textured_surfaces && surface.texture().is_some() {
@@ -646,7 +670,6 @@ pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
     // Project the active outer axis edges before dropping `chart_ctx` so we can draw the axis
     // descriptions directly onto `area` without borrow conflicts.
     let (ax_range, ay_range) = area.get_pixel_range();
-    let (tile_w, tile_h) = area.dim_in_pixel();
     let (center_local, projected_axis_edges) = {
         let coord = chart_ctx.as_coord_spec();
         let to_local = |p: [f32; 3]| -> (i32, i32) {
@@ -710,12 +733,33 @@ pub(crate) fn draw_single_chart_3d_with_options<DB: DrawingBackend>(
             h_pos,
             v_pos,
             (text_w, 16),
-            (tile_w as i32, tile_h as i32),
+            (tile_w.saturating_sub(cb_w) as i32, tile_h as i32),
             title_top,
         );
         if let Err(err) = area.draw_text(text, &style, clamped) {
             tracing::warn!(?err, "failed to draw 3D axis label");
         }
+    }
+
+    if cb_w > 0
+        && let Some((cmap, z_range)) = chart.colorbar_surface_spec()
+    {
+        let bar_y0 = (plot_pixel_range.1.start - ay_range.start + 12).max(title_top + 4);
+        let bar_y1 = (plot_pixel_range.1.end - ay_range.start - 12).max(bar_y0 + 20);
+        draw_colorbar(
+            area,
+            tile_w.saturating_sub(cb_w) as i32,
+            bar_y0,
+            bar_y1,
+            cmap,
+            z_range,
+            false,
+            chart.effective_colorbar_label(),
+            chart.effective_colorbar_tick_format(),
+            chart.colorbar().ticks().unwrap_or(6),
+            theme,
+            include_native_cb_label,
+        );
     }
 
     Some(plot_pixel_range)
@@ -1022,5 +1066,35 @@ mod tests {
             svg_gpu_base.matches("<polygon ").count() < svg_cpu.matches("<polygon ").count(),
             "expected skipping textured surface quads when GPU layer is active"
         );
+    }
+
+    #[test]
+    fn chart3d_renders_vertical_colorbar_when_enabled() {
+        use crate::model::{ColorMap, Surface3D, TickFormat};
+
+        let surf = Surface3D::from_fn("Wave", (-2.0, 2.0), (-2.0, 2.0), 8, 8, |x, y| x - y)
+            .with_colormap(ColorMap::Inferno)
+            .with_z_range(-4.0, 4.0);
+        let chart = Chart3D::new("3D Colorbar")
+            .add_surface(surf)
+            .labels("X", "Y", "Intensity")
+            .with_z_tick_format(TickFormat::unit_fixed(1, " W"))
+            .with_colorbar(true);
+        let cam = Camera3DView {
+            pitch: 0.5,
+            yaw: 0.6,
+            base_scale: 0.7,
+            zoom: 1.0,
+            pan: (0.0, 0.0, 0.0),
+        };
+
+        let mut svg = String::new();
+        {
+            let root = SVGBackend::with_string(&mut svg, (640, 440)).into_drawing_area();
+            draw_single_chart_3d(&chart, cam, &root, &ChartTheme::light());
+            root.present().expect("present 3d colorbar svg");
+        }
+        assert!(svg.contains("0.0 W"), "expected formatted colorbar tick in 3D SVG");
+        assert!(svg.contains("Intensity"), "expected colorbar/Z label in 3D SVG");
     }
 }

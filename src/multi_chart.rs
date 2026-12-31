@@ -2763,8 +2763,6 @@ impl MultiChart {
                     (chart.heatmap(), tile.cached_heatmap_bytes())
                 {
                     let margins = plot_margins_2d(chart);
-                    let ((xmin, xmax), (ymin, ymax)) =
-                        resolve_2d_bounds_with_view(chart, tile.view_2d.get());
                     let (hx0, hx1) = hm.x_range();
                     let (hy0, hy1) = hm.y_range();
 
@@ -2776,7 +2774,11 @@ impl MultiChart {
                         scalar_rgba: rgba,
                         colormap: hm.colormap(),
                         margins: (margins.left, margins.right, margins.top, margins.bottom),
-                        vis_bounds: (xmin, xmax, ymin, ymax),
+                        vis_bounds_fn: move || {
+                            let ((xmin, xmax), (ymin, ymax)) =
+                                resolve_2d_bounds_with_view(chart, tile.view_2d.get());
+                            (xmin, xmax, ymin, ymax)
+                        },
                         hm_bounds: (hx0, hx1, hy0, hy1),
                         log_x: chart.log_x(),
                         log_y: chart.log_y(),

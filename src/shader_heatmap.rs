@@ -196,8 +196,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 /// `iced::widget::shader::Program` rendering a [`crate::Heatmap2D`] clipped to a 2D chart's
 /// inner plotting area.
-#[derive(Clone, Debug)]
-pub(crate) struct Heatmap2DShaderProgram {
+pub(crate) struct Heatmap2DShaderProgram<F>
+where
+    F: Fn() -> (f32, f32, f32, f32),
+{
     pub tile_gpu_id: u64,
     pub heatmap_id: u64,
     pub tex_width: u32,
@@ -206,8 +208,10 @@ pub(crate) struct Heatmap2DShaderProgram {
     pub colormap: ColorMap,
     /// `(left, right, top, bottom)` logical pixel margins around the 2D plot area.
     pub margins: (u32, u32, u32, u32),
-    /// Active visible `(xmin, xmax, ymin, ymax)` data bounds.
-    pub vis_bounds: (f32, f32, f32, f32),
+    /// Evaluates the live visible `(xmin, xmax, ymin, ymax)` data bounds on every draw pass so
+    /// interactive mouse pan/zoom/reset moves the GPU heatmap in exact lockstep with `plotters`
+    /// axes and contours without needing a `MultiChart::view` rebuild.
+    pub vis_bounds_fn: F,
     /// Heatmap `(x0, x1, y0, y1)` data domain.
     pub hm_bounds: (f32, f32, f32, f32),
     pub log_x: bool,
@@ -215,7 +219,10 @@ pub(crate) struct Heatmap2DShaderProgram {
     pub interpolate: bool,
 }
 
-impl<Message> shader::Program<Message> for Heatmap2DShaderProgram {
+impl<Message, F> shader::Program<Message> for Heatmap2DShaderProgram<F>
+where
+    F: Fn() -> (f32, f32, f32, f32),
+{
     type State = ();
     type Primitive = Heatmap2DPrimitive;
 
@@ -233,7 +240,7 @@ impl<Message> shader::Program<Message> for Heatmap2DShaderProgram {
             scalar_rgba: self.scalar_rgba.clone(),
             colormap: self.colormap,
             margins: self.margins,
-            vis_bounds: self.vis_bounds,
+            vis_bounds: (self.vis_bounds_fn)(),
             hm_bounds: self.hm_bounds,
             log_x: self.log_x,
             log_y: self.log_y,
@@ -918,5 +925,50 @@ mod tests {
             b_mid[1] > 220,
             "expected bilinear scalar midpoint pixel to evaluate bright-green Turbo(~0.5), got {b_mid:?}"
         );
+    }
+
+    #[test]
+    fn shader_program_reads_live_vis_bounds_across_pan_updates() {
+        use std::cell::Cell;
+
+        let live_bounds = Cell::new((-2.0_f32, 2.0_f32, -1.5_f32, 1.5_f32));
+        let program = Heatmap2DShaderProgram {
+            tile_gpu_id: 7,
+            heatmap_id: 1,
+            tex_width: 2,
+            tex_height: 2,
+            scalar_rgba: Bytes::from_static(&[0; 16]),
+            colormap: ColorMap::Coolwarm,
+            margins: (50, 72, 24, 38),
+            vis_bounds_fn: || live_bounds.get(),
+            hm_bounds: (-2.0, 2.0, -1.5, 1.5),
+            log_x: false,
+            log_y: false,
+            interpolate: true,
+        };
+
+        let bounds = Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let p0 = <Heatmap2DShaderProgram<_> as shader::Program<()>>::draw(
+            &program,
+            &(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        assert_eq!(p0.vis_bounds, (-2.0, 2.0, -1.5, 1.5));
+
+        // Simulate interactive mouse pan inside Tile2DOverlay without rebuilding MultiChart::view.
+        live_bounds.set((-1.0, 3.0, -0.5, 2.5));
+        let p1 = <Heatmap2DShaderProgram<_> as shader::Program<()>>::draw(
+            &program,
+            &(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        assert_eq!(p1.vis_bounds, (-1.0, 3.0, -0.5, 2.5));
     }
 }
